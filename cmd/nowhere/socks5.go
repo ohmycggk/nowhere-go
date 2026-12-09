@@ -208,12 +208,15 @@ func socksReply(w io.Writer, rep byte, addr net.Addr) error {
 }
 
 func decodeSocksUDP(pkt []byte) (wire.Target, []byte, error) {
-	if len(pkt) < 7 || pkt[2] != 0 {
+	if len(pkt) < 7 || pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0 || len(pkt)-3 > 65535 {
 		return wire.Target{}, nil, fmt.Errorf("invalid socks udp packet")
 	}
 	target, n, err := wire.DecodeTarget(pkt[3:])
 	if err != nil {
 		return wire.Target{}, nil, err
+	}
+	if n < 0 || n > len(pkt)-3 {
+		return wire.Target{}, nil, fmt.Errorf("invalid socks udp packet")
 	}
 	return target, pkt[3+n:], nil
 }

@@ -44,6 +44,7 @@ type nw3Config struct {
 	sni       string
 	pin       string
 	morph     bool
+	udp       wire.UDPMode
 	grade     morph.Grade
 	cipher    morph.Cipher
 	log       logLevel
@@ -70,7 +71,7 @@ func urlEdition(raw string) (string, error) {
 		return "", fmt.Errorf("unsupported URL scheme")
 	}
 	nw2 := hasLiteralQuery(u.RawQuery, "up", "down", "mux", "next", "socks")
-	nw3 := hasLiteralQuery(u.RawQuery, "in", "out", "rate", "etar", "grade", "cipher")
+	nw3 := hasLiteralQuery(u.RawQuery, "in", "out", "rate", "etar", "grade", "cipher", "udp")
 	if nw2 && nw3 {
 		return "", fmt.Errorf("nw2 and nw3 options cannot be combined")
 	}
@@ -95,7 +96,7 @@ func hasLiteralQuery(rawQuery string, names ...string) bool {
 	return false
 }
 
-// parseNW3Query mirrors Nowhere 3.5's query_first: query keys are matched
+// parseNW3Query mirrors Nowhere 3.6.1's query_first: query keys are matched
 // literally without percent-decoding, the first occurrence of a recognized key
 // wins (later duplicates are ignored even if malformed), and recognized values
 // are strictly percent-decoded as UTF-8.
@@ -217,11 +218,11 @@ func parseNW3(raw string, vectorRequiresIn bool) (nw3Config, error) {
 	var allowed []string
 	switch cfg.kind {
 	case nw3Portal:
-		allowed = []string{"tls", "crt", "key", "rate", "etar", "dial", "dial4", "dial6", "morph", "grade", "cipher", "out", "log"}
+		allowed = []string{"tls", "crt", "key", "rate", "etar", "dial", "dial4", "dial6", "morph", "grade", "cipher", "udp", "out", "log"}
 	case nw3Vector:
-		allowed = []string{"in", "sni", "pin", "rate", "etar", "morph", "grade", "cipher", "log", "crt", "key"}
+		allowed = []string{"in", "sni", "pin", "rate", "etar", "morph", "grade", "cipher", "udp", "log", "crt", "key"}
 	case nw3Egress:
-		allowed = []string{"sni", "pin", "morph", "grade", "cipher", "dial", "dial4", "dial6", "rate", "etar", "log", "crt", "key"}
+		allowed = []string{"sni", "pin", "morph", "grade", "cipher", "udp", "dial", "dial4", "dial6", "rate", "etar", "log", "crt", "key"}
 	}
 	q, err := parseNW3Query(u.RawQuery, allowed...)
 	if err != nil {
@@ -270,6 +271,13 @@ func parseNW3(raw string, vectorRequiresIn bool) (nw3Config, error) {
 			return nw3Config{}, err
 		}
 		cfg.cipher = cipher
+	}
+	if v, ok := first("udp"); ok {
+		mode, err := wire.ParseUDPMode(v)
+		if err != nil {
+			return nw3Config{}, err
+		}
+		cfg.udp = mode
 	}
 	if v, ok := first("log"); ok {
 		level, err := parseLogLevel(v)

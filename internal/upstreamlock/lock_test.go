@@ -41,8 +41,12 @@ func TestDefaultLockIsNowhere3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lock.Version != "3.5.0" || lock.Commit != "000008d143d44688e9ed92363bd7fb1061f2cf06" {
+	if lock.Version != "3.6.1" || lock.Commit != "00000a0f5706767a4a8dc2f662934ec4af282df6" {
 		t.Fatalf("UPSTREAM.lock = %s %s", lock.Version, lock.Commit)
+	}
+	const wantProtocol = "442a60f1700a0123a4e4fb97ea20e8270c97f5e0db0ec4ec31333fe4f52653fe"
+	if lock.ProtocolSHA256 != wantProtocol {
+		t.Fatalf("nw3 protocol hash = %s, want %s", lock.ProtocolSHA256, wantProtocol)
 	}
 	// Both locks define vector_tree_sha256 the same way: sha256-tree-v1 over
 	// the files of their own corpus directory.

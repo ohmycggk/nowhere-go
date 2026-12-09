@@ -1,10 +1,10 @@
 {
   "protocol": "nw3",
-  "upstream_version": "3.1.0",
-  "upstream_commit": "000006531ca60321a02b50d270ab2e22f37701e3",
+  "upstream_version": "3.6.1",
+  "upstream_commit": "00000a0f5706767a4a8dc2f662934ec4af282df6",
   "exporter_version": "nowhere-vector-export/5",
   "notes": [
-    "upstream Nowhere ships no fixed Morph vectors; these are derived from the wire contract in Nowhere/src/transport/morph.rs (MORPH_ROOT_SALT + HMAC-SHA256 expand with a 0x01 info terminator)",
+    "upstream Nowhere ships no fixed Morph vectors; these are derived from the wire contract in Nowhere/src/transport/morph.rs (MORPH_ROOT_SALT + HMAC-SHA256 expand with a 0x01 info terminator), revalidated unchanged at v3.6.1",
     "root = HMAC-SHA256(key=\"nowhere/nw3/morph\", msg=shared_key_text_bytes)",
     "key(info) = HMAC-SHA256(key=root, msg=info || 0x01)",
     "shared_key_text enters the KDF as text bytes, without hex decoding",

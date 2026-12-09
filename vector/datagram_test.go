@@ -51,7 +51,7 @@ func TestOpenUDPRejectsMissingDatagramSupport(t *testing.T) {
 	}
 	defer client.Close()
 
-	if _, err := client.OpenUDP(context.Background(), wire.Target{}); err == nil {
+	if _, err := client.OpenUDP(context.Background()); err == nil {
 		t.Fatal("OpenUDP accepted a connection without DATAGRAM support")
 	}
 	if conn.opened {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ohmycggk/nowhere-go/egress"
 	"github.com/ohmycggk/nowhere-go/flowio"
+	"github.com/ohmycggk/nowhere-go/internal/udperr"
 	"github.com/ohmycggk/nowhere-go/morph"
 	"github.com/ohmycggk/nowhere-go/nw2/wire"
 	"github.com/ohmycggk/nowhere-go/portal"
@@ -21,9 +22,11 @@ import (
 	nw3wire "github.com/ohmycggk/nowhere-go/wire"
 )
 
+const cliUDPBufferSize = 3 + 65535
+
 var cliUDPBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 65535)
+		b := make([]byte, cliUDPBufferSize)
 		return &b
 	},
 }
@@ -55,6 +58,10 @@ func runNW3(ctx context.Context, cfg nw3Config, log *logger) error {
 }
 
 func runNW3Portal(ctx context.Context, cfg nw3Config, log *logger) error {
+	rt, err := loadNW3(cfg)
+	if err != nil {
+		return err
+	}
 	tlsCfg, err := loadServerTLSALPN(cfg.certPath, cfg.keyPath, cfg.tlsMode, nw3wire.ALPN)
 	if err != nil {
 		return err
@@ -71,7 +78,7 @@ func runNW3Portal(ctx context.Context, cfg nw3Config, log *logger) error {
 				addr: cfg.socks, user: cfg.socksUser, pass: cfg.socksPass, fd: fd,
 			}}
 		} else {
-			upstream = directUpstream{fd}
+			upstream = nw3Direct(cfg.dial, rt)
 		}
 	}
 	srv, err := portal.New(portal.Config{
@@ -82,6 +89,7 @@ func runNW3Portal(ctx context.Context, cfg nw3Config, log *logger) error {
 		TLS:              tlsCfg,
 		Upstream:         upstream,
 		Egress:           cfg.exit == nw3ExitEgress,
+		UDPMode:          cfg.udp,
 		UploadMbps:       cfg.rate,
 		DownloadMbps:     cfg.etar,
 		DatagramOverhead: nw3DatagramOverhead(cfg.morph),
@@ -139,13 +147,17 @@ func runNW3Vector(ctx context.Context, cfg nw3Config, log *logger) error {
 				errCh <- err
 				return
 			}
-			go serveNW3SOCKS(ctx, client, conn, cfg.inUser, cfg.inPass, rt.TCPDataBuf, log)
+			go serveNW3SOCKS(ctx, client, conn, cfg.inUser, cfg.inPass, rt.TCPDataBuf, cfg.udp, rt.UDPIdleTimeout, log)
 		}
 	}()
 	return waitDone(ctx, errCh)
 }
 
 func runNW3Egress(ctx context.Context, cfg nw3Config, log *logger) error {
+	rt, err := loadNW3(cfg)
+	if err != nil {
+		return err
+	}
 	fd := familyDialer{policy: cfg.dial}
 	tlsCfg, err := clientTLSConfigALPN(cfg.sni, cfg.pin, cfg.endpoint.host, nw3wire.ALPN)
 	if err != nil {
@@ -156,7 +168,8 @@ func runNW3Egress(ctx context.Context, cfg nw3Config, log *logger) error {
 		Morph:            cfg.morph,
 		MorphCipher:      cfg.cipher,
 		MorphGrade:       cfg.grade,
-		Upstream:         directUpstream{fd},
+		Upstream:         nw3Direct(cfg.dial, rt),
+		UDPMode:          cfg.udp,
 		UploadMbps:       cfg.rate,
 		DownloadMbps:     cfg.etar,
 		DatagramOverhead: nw3DatagramOverhead(cfg.morph),
@@ -185,6 +198,7 @@ func newNW3Vector(ctx context.Context, cfg nw3Config) (*vector.Client, error) {
 		Morph:            cfg.morph,
 		MorphCipher:      cfg.cipher,
 		MorphGrade:       cfg.grade,
+		UDPMode:          cfg.udp,
 		UploadMbps:       cfg.rate,
 		DownloadMbps:     cfg.etar,
 		DatagramOverhead: nw3DatagramOverhead(cfg.morph),
@@ -209,7 +223,7 @@ func newNW3Vector(ctx context.Context, cfg nw3Config) (*vector.Client, error) {
 }
 
 func dialNW3Carrier(ctx context.Context, cfg nw3Config, tlsCfg *tls.Config, client bool) (qio.Conn, error) {
-	pc, err := net.ListenPacket("udp", "")
+	pc, err := (familyDialer{policy: cfg.dial}).listenPacket(cfg.endpoint.udpAddr())
 	if err != nil {
 		return nil, err
 	}
@@ -314,14 +328,27 @@ func (m *multiNW3) Close() error {
 	return err
 }
 
-type directUpstream struct{ d familyDialer }
-
-func (u directUpstream) DialTCP(ctx context.Context, target nw3wire.Target) (net.Conn, error) {
-	return u.d.DialContext(ctx, "tcp", target.HostPort())
-}
-
-func (u directUpstream) DialUDP(ctx context.Context, target nw3wire.Target) (net.Conn, error) {
-	return u.d.DialContext(ctx, "udp", target.HostPort())
+func nw3Direct(policy dialPolicy, rt runtime.Settings) portal.Direct {
+	direct := portal.Direct{
+		TCPDialTimeout: rt.TCPDialTimeout,
+		UDPDialTimeout: rt.UDPDialTimeout,
+	}
+	switch policy.mode {
+	case dialDualStack:
+		direct.SourceAddr4 = policy.v4
+		direct.SourceAddr6 = policy.v6
+	case dialLegacy:
+		if policy.legacy != nil {
+			if policy.legacy.To4() != nil {
+				direct.SourceAddr4 = policy.legacy
+				direct.DisableIPv6 = true
+			} else {
+				direct.SourceAddr6 = policy.legacy
+				direct.DisableIPv4 = true
+			}
+		}
+	}
+	return direct
 }
 
 type socksUpstream struct{ socksDialer }
@@ -334,7 +361,15 @@ func (s socksUpstream) DialUDP(ctx context.Context, target nw3wire.Target) (net.
 	return s.DialContext(ctx, "udp", target.HostPort())
 }
 
-func serveNW3SOCKS(ctx context.Context, client *vector.Client, conn net.Conn, user, pass string, tcpBufSize int, log *logger) {
+func (s socksUpstream) OpenUDP(ctx context.Context) (net.Conn, error) {
+	control, udp, err := s.socksDialer.dialUDPAssociation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return newSocksAddressedUDPConn(control, udp), nil
+}
+
+func serveNW3SOCKS(ctx context.Context, client *vector.Client, conn net.Conn, user, pass string, tcpBufSize int, udpMode nw3wire.UDPMode, udpIdleTimeout time.Duration, log *logger) {
 	defer conn.Close()
 	var cmd byte
 	var target wire.Target
@@ -367,7 +402,7 @@ func serveNW3SOCKS(ctx context.Context, client *vector.Client, conn net.Conn, us
 		}
 		flowio.RelaySize(conn, remote, nil, nil, tcpBufSize)
 	case socksCmdUDP:
-		if err := serveNW3UDP(ctx, client, conn, target, log); err != nil {
+		if err := serveNW3UDP(ctx, client, conn, target, udpMode, udpIdleTimeout, log); err != nil {
 			log.debug("udp associate: %v", err)
 		}
 	default:
@@ -375,7 +410,123 @@ func serveNW3SOCKS(ctx context.Context, client *vector.Client, conn net.Conn, us
 	}
 }
 
-func serveNW3UDP(ctx context.Context, client *vector.Client, control net.Conn, requested wire.Target, log *logger) error {
+type nw3UDPClient interface {
+	OpenUDP(context.Context) (net.Conn, error)
+	OpenUDPTarget(context.Context, nw3wire.Target) (net.Conn, error)
+}
+
+var (
+	_ portal.Upstream     = socksUpstream{}
+	_ portal.Upstream     = portal.Direct{}
+	_ nw3UDPClient        = (*vector.Client)(nil)
+	_ flowio.PacketWriter = (*socksAddressedUDPConn)(nil)
+)
+
+type nw3UDPFlow struct {
+	conn   net.Conn
+	idle   time.Duration
+	onIdle func()
+
+	mu     sync.Mutex
+	timer  *time.Timer
+	stop   chan struct{}
+	last   time.Time
+	closed bool
+}
+
+func newNW3UDPFlow(conn net.Conn, idle time.Duration, onIdle func(*nw3UDPFlow)) *nw3UDPFlow {
+	f := &nw3UDPFlow{conn: conn, idle: idle, stop: make(chan struct{}), last: time.Now()}
+	if onIdle != nil {
+		f.onIdle = func() { onIdle(f) }
+	}
+	if idle > 0 {
+		f.timer = time.NewTimer(idle)
+		go f.watchIdle()
+	}
+	return f
+}
+
+func (f *nw3UDPFlow) watchIdle() {
+	for {
+		select {
+		case <-f.timer.C:
+		case <-f.stop:
+			return
+		}
+		f.mu.Lock()
+		if f.closed {
+			f.mu.Unlock()
+			return
+		}
+		remaining := f.idle - time.Since(f.last)
+		if remaining > 0 {
+			f.timer.Reset(remaining)
+			f.mu.Unlock()
+			continue
+		}
+		f.closed = true
+		f.timer.Stop()
+		f.mu.Unlock()
+		_ = f.conn.Close()
+		if f.onIdle != nil {
+			f.onIdle()
+		}
+		return
+	}
+}
+
+func (f *nw3UDPFlow) touch() {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	f.last = time.Now()
+	if f.timer != nil {
+		f.timer.Reset(f.idle)
+	}
+	f.mu.Unlock()
+}
+
+func (f *nw3UDPFlow) isClosed() bool {
+	f.mu.Lock()
+	closed := f.closed
+	f.mu.Unlock()
+	return closed
+}
+
+func writeNW3UDPPacket(flow *nw3UDPFlow, p []byte) error {
+	sent, err := flowio.WritePacket(flow.conn, p)
+	if err != nil {
+		return err
+	}
+	if sent {
+		flow.touch()
+	}
+	// false,nil is a consumed drop: keep the Flow and its idle deadline
+	// unchanged, and let the next datagram try again.
+	return nil
+}
+
+func (f *nw3UDPFlow) close() {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	f.closed = true
+	if f.timer != nil {
+		f.timer.Stop()
+	}
+	close(f.stop)
+	f.mu.Unlock()
+	_ = f.conn.Close()
+}
+
+func serveNW3UDP(ctx context.Context, client nw3UDPClient, control net.Conn, requested wire.Target, mode nw3wire.UDPMode, idleTimeout time.Duration, log *logger) error {
+	if !mode.Valid() {
+		return fmt.Errorf("udp must be socket or target")
+	}
 	peerHost, _, err := net.SplitHostPort(control.RemoteAddr().String())
 	if err != nil {
 		_ = socksReply(control, 0x01, nil)
@@ -386,7 +537,6 @@ func serveNW3UDP(ctx context.Context, client *vector.Client, control net.Conn, r
 	// A UDP ASSOCIATE request address is a source constraint, not a dial
 	// target: the unspecified address means "any source", a matching IP with a
 	// nonzero port pins the client source port. Domains are not constraints.
-	var wantPort uint16
 	if requested.Type == wire.TargetTypeDomain {
 		_ = socksReply(control, 0x02, nil)
 		return fmt.Errorf("domain udp source constraint unsupported")
@@ -395,7 +545,6 @@ func serveNW3UDP(ctx context.Context, client *vector.Client, control net.Conn, r
 		_ = socksReply(control, 0x02, nil)
 		return fmt.Errorf("udp source ip differs from control peer")
 	}
-	wantPort = requested.Port
 	udp, err := net.ListenPacket("udp", bindUDPFor(control))
 	if err != nil {
 		_ = socksReply(control, 0x01, nil)
@@ -407,56 +556,168 @@ func serveNW3UDP(ctx context.Context, client *vector.Client, control net.Conn, r
 	if err := socksReply(control, 0x00, udp.LocalAddr()); err != nil {
 		return err
 	}
+
+	// The association context is independent of any one Flow. Ending or idling
+	// a Flow must not close the SOCKS control association, while control EOF,
+	// unexpected control data, or parent cancellation must unblock OpenUDP and
+	// close every active Flow so blocked uploads and readers can finish.
+	assocCtx, cancelAssoc := context.WithCancel(ctx)
 	type destKey struct {
 		host string
 		port uint16
 	}
 	var mu sync.Mutex
-	flows := map[destKey]net.Conn{}
+	flows := map[destKey]*nw3UDPFlow{}
+	shuttingDown := false
 	var readers sync.WaitGroup
-	// expected pins the accepted client source: the request port when given,
-	// otherwise the first datagram source. nil means nothing pinned yet.
-	var expected *net.UDPAddr
-	if wantPort != 0 {
-		expected = &net.UDPAddr{IP: peerIP, Port: int(wantPort)}
-	}
-	defer func() {
+	closeAll := func() {
+		cancelAssoc()
+		closeUDP()
 		mu.Lock()
-		for key, c := range flows {
-			_ = c.Close()
+		shuttingDown = true
+		active := make([]*nw3UDPFlow, 0, len(flows))
+		for key, flow := range flows {
+			active = append(active, flow)
 			delete(flows, key)
 		}
 		mu.Unlock()
-		readers.Wait()
-	}()
-	done := make(chan struct{})
+		for _, flow := range active {
+			flow.close()
+		}
+	}
+	retire := func(key destKey, flow *nw3UDPFlow) {
+		mu.Lock()
+		if flows[key] == flow {
+			delete(flows, key)
+		}
+		mu.Unlock()
+		flow.close()
+	}
+	startReader := func(key destKey, flow *nw3UDPFlow, src net.Addr, target wire.Target) {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			defer retire(key, flow)
+			rbp := cliUDPBufPool.Get().(*[]byte)
+			defer cliUDPBufPool.Put(rbp)
+			rbuf := *rbp
+			for {
+				n, err := flow.conn.Read(rbuf)
+				if err == nil {
+					if mode == nw3wire.UDPSocket && n == 0 {
+						continue
+					}
+					var pkt []byte
+					if mode == nw3wire.UDPSocket {
+						// The addressed Flow already carries the actual source
+						// Address||Payload. Preserve it byte-for-byte, including
+						// Domain sources, and add only the SOCKS UDP prefix.
+						pkt = make([]byte, 3+n)
+						copy(pkt[3:], rbuf[:n])
+					} else {
+						pkt, err = encodeSocksUDP(target, rbuf[:n])
+						if err != nil {
+							continue
+						}
+					}
+					if _, writeErr := udp.WriteTo(pkt, src); writeErr == nil {
+						flow.touch()
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	openFlow := func(key destKey, nt nw3wire.Target) (*nw3UDPFlow, error) {
+		var conn net.Conn
+		var err error
+		if mode == nw3wire.UDPSocket {
+			conn, err = client.OpenUDP(assocCtx)
+		} else {
+			conn, err = client.OpenUDPTarget(assocCtx, nt)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if conn == nil {
+			return nil, fmt.Errorf("nw3 udp open returned a nil connection")
+		}
+		flow := newNW3UDPFlow(conn, idleTimeout, func(f *nw3UDPFlow) { retire(key, f) })
+		mu.Lock()
+		if shuttingDown {
+			mu.Unlock()
+			flow.close()
+			return nil, net.ErrClosed
+		}
+		if old := flows[key]; old != nil {
+			mu.Unlock()
+			flow.close()
+			return nil, fmt.Errorf("nw3 udp flow already exists")
+		}
+		flows[key] = flow
+		mu.Unlock()
+		return flow, nil
+	}
+
+	controlDone := make(chan struct{})
+	var controlErr error
 	stopCtx := context.AfterFunc(ctx, func() {
 		_ = control.SetReadDeadline(time.Now())
-		closeUDP()
+		closeAll()
 	})
-	defer stopCtx()
 	go func() {
 		var b [1]byte
-		_, _ = control.Read(b[:])
-		close(done)
-		// Unblock udp.ReadFrom immediately when the SOCKS TCP control stream ends.
-		closeUDP()
+		n, err := control.Read(b[:])
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			controlErr = ctxErr
+		} else {
+			switch {
+			case n > 0:
+				controlErr = fmt.Errorf("unexpected socks udp control data")
+			case err == io.EOF:
+				controlErr = nil
+			case err != nil:
+				controlErr = err
+			default:
+				controlErr = io.ErrUnexpectedEOF
+			}
+		}
+		cancelAssoc()
+		close(controlDone)
+		closeAll()
 	}()
 	defer func() {
+		stopCtx()
+		cancelAssoc()
 		_ = control.SetReadDeadline(time.Now())
-		<-done
+		closeAll()
+		<-controlDone
+		readers.Wait()
 	}()
+
+	// expected pins the accepted client source: the request port when given,
+	// otherwise the first fully valid datagram source. Invalid datagrams never
+	// pin a source and never open a Flow.
+	var expected *net.UDPAddr
+	if requested.Port != 0 {
+		expected = &net.UDPAddr{IP: peerIP, Port: int(requested.Port)}
+	}
 	bp := cliUDPBufPool.Get().(*[]byte)
 	defer cliUDPBufPool.Put(bp)
 	buf := *bp
 	for {
 		n, src, err := udp.ReadFrom(buf)
 		if err != nil {
+			if udperr.IsTransient(err) {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-done:
-				return nil
+			case <-controlDone:
+				return controlErr
 			default:
 				return err
 			}
@@ -465,70 +726,65 @@ func serveNW3UDP(ctx context.Context, client *vector.Client, control net.Conn, r
 		if !ok || !from.IP.Equal(peerIP) {
 			continue
 		}
-		mu.Lock()
-		if expected == nil {
-			expected = from
-		}
-		accept := expected.Port == from.Port && expected.IP.Equal(from.IP)
-		mu.Unlock()
-		if !accept {
+		if expected != nil && (expected.Port != from.Port || !expected.IP.Equal(from.IP)) {
 			continue
 		}
 		target, payload, err := decodeSocksUDP(buf[:n])
 		if err != nil {
 			continue
 		}
-		key := destKey{host: targetHost(target), port: target.Port}
-		mu.Lock()
-		pc := flows[key]
-		mu.Unlock()
-		if pc == nil {
-			nt, err := toNW3Target(target)
-			if err != nil {
-				continue
-			}
-			pc, err = client.OpenUDP(ctx, nt)
-			if err != nil {
-				log.debug("open udp %s: %v", nt.HostPort(), err)
-				continue
-			}
-			mu.Lock()
-			flows[key] = pc
-			mu.Unlock()
-			readers.Add(1)
-			go func(key destKey, pc net.Conn, src net.Addr, target wire.Target) {
-				defer readers.Done()
-				rbp := cliUDPBufPool.Get().(*[]byte)
-				defer func() {
-					cliUDPBufPool.Put(rbp)
-					_ = pc.Close()
-					mu.Lock()
-					if flows[key] == pc {
-						delete(flows, key)
-					}
-					mu.Unlock()
-				}()
-				rbuf := *rbp
-				for {
-					n, err := pc.Read(rbuf)
-					if err != nil {
-						return
-					}
-					pkt, err := encodeSocksUDP(target, rbuf[:n])
-					if err != nil {
-						continue
-					}
-					_, _ = udp.WriteTo(pkt, src)
-				}
-			}(key, pc, src, target)
+		nt, err := toNW3Target(target)
+		if err != nil {
+			continue
 		}
-		if _, err := pc.Write(payload); err != nil {
-			_ = pc.Close()
+		if expected == nil {
+			expected = from
+		}
+		key := destKey{}
+		if mode == nw3wire.UDPTarget {
+			key = destKey{host: targetHost(target), port: target.Port}
+		}
+		body := payload
+		if mode == nw3wire.UDPSocket {
+			body = buf[3:n]
+		}
+		// Write one validated datagram. If an upstream Flow ended between the
+		// lookup and Write, retire it and retry once so the next valid packet
+		// rebuilds instead of being lost.
+		for attempt := 0; attempt < 2; attempt++ {
 			mu.Lock()
-			if flows[key] == pc {
-				delete(flows, key)
-			}
+			flow := flows[key]
 			mu.Unlock()
+			if flow == nil || flow.isClosed() {
+				if flow != nil {
+					retire(key, flow)
+				}
+				flow, err = openFlow(key, nt)
+				if err != nil {
+					select {
+					case <-controlDone:
+						return controlErr
+					case <-ctx.Done():
+						return ctx.Err()
+					default:
+					}
+					log.debug("open udp %s: %v", nt.HostPort(), err)
+					break
+				}
+				startReader(key, flow, from, target)
+			}
+			writeErr := writeNW3UDPPacket(flow, body)
+			if writeErr == nil {
+				break
+			}
+			retire(key, flow)
+			select {
+			case <-controlDone:
+				return controlErr
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
 		}
 	}
 }

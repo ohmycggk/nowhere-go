@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -34,6 +35,9 @@ type Config struct {
 	DialQUIC     func(ctx context.Context) (qio.Conn, error)
 	UploadMbps   int
 	DownloadMbps int
+	// UDPMode selects addressed UDP socket packets or legacy bare-payload
+	// target associations. The zero value is UDPSocket.
+	UDPMode wire.UDPMode
 	// DatagramOverhead is subtracted from the QUIC datagram size. Morph UDP
 	// uses 12 for the unmasked nonce so the prefix counts toward the path MTU.
 	DatagramOverhead int
@@ -67,6 +71,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if !cfg.MorphGrade.Valid() {
 		return nil, errors.New("grade must be full or core")
+	}
+	if !cfg.UDPMode.Valid() {
+		return nil, errors.New("udp must be socket or target")
 	}
 	if cfg.DialQUIC != nil {
 		if cfg.DialTCP != nil {
@@ -109,12 +116,24 @@ func New(cfg Config) (*Client, error) {
 
 // OpenTCP opens one TCP flow.
 func (c *Client) OpenTCP(ctx context.Context, target wire.Target) (net.Conn, error) {
-	return c.open(ctx, wire.FlowTCP, target)
+	return c.open(ctx, wire.FlowTCP, c.cfg.UDPMode, target)
 }
 
-// OpenUDP opens one UDP association. Each Read/Write is one datagram.
-func (c *Client) OpenUDP(ctx context.Context, target wire.Target) (net.Conn, error) {
-	return c.open(ctx, wire.FlowUDP, target)
+// OpenUDP opens one addressed UDP socket association. Each Read/Write is one
+// complete SOCKS-shaped Address||Payload datagram.
+func (c *Client) OpenUDP(ctx context.Context) (net.Conn, error) {
+	if c.cfg.UDPMode != wire.UDPSocket {
+		return nil, errors.New("nw3: OpenUDP requires udp socket mode")
+	}
+	return c.open(ctx, wire.FlowUDP, wire.UDPSocket, wire.Target{})
+}
+
+// OpenUDPTarget opens one legacy bare-payload UDP association to target.
+func (c *Client) OpenUDPTarget(ctx context.Context, target wire.Target) (net.Conn, error) {
+	if c.cfg.UDPMode != wire.UDPTarget {
+		return nil, errors.New("nw3: OpenUDPTarget requires udp target mode")
+	}
+	return c.open(ctx, wire.FlowUDP, wire.UDPTarget, target)
 }
 
 // Close releases the QUIC connection, if any.
@@ -133,14 +152,16 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) open(ctx context.Context, kind wire.FlowKind, target wire.Target) (net.Conn, error) {
+func (c *Client) open(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode, target wire.Target) (net.Conn, error) {
+	setupCtx, cancel := context.WithTimeout(ctx, c.rt.FlowSetupTimeout)
+	defer cancel()
 	if c.cfg.DialQUIC != nil {
-		return c.openQUIC(ctx, kind, target)
+		return c.openQUIC(setupCtx, kind, mode, target)
 	}
-	return c.openTLS(ctx, kind, target)
+	return c.openTLS(setupCtx, kind, mode, target)
 }
 
-func (c *Client) openTLS(ctx context.Context, kind wire.FlowKind, target wire.Target) (net.Conn, error) {
+func (c *Client) openTLS(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode, target wire.Target) (net.Conn, error) {
 	raw, err := c.cfg.DialTCP(ctx, c.cfg.PortalAddr)
 	if err != nil {
 		return nil, err
@@ -167,11 +188,13 @@ func (c *Client) openTLS(ctx context.Context, kind wire.FlowKind, target wire.Ta
 		}
 		return nil, err
 	}
+	clearDeadline := armContextDeadline(ctx, tlsConn)
+	defer clearDeadline()
 	if err := wire.WriteAuthFrame(tlsConn, c.creds, wire.RoleVector, wire.AuthTLS, exp); err != nil {
 		_ = tlsConn.Close()
 		return nil, err
 	}
-	if err := wire.WriteFlowRequest(tlsConn, kind, target); err != nil {
+	if err := wire.WriteFlowRequestWithMode(tlsConn, kind, mode, target); err != nil {
 		_ = tlsConn.Close()
 		return nil, err
 	}
@@ -184,14 +207,13 @@ func (c *Client) openTLS(ctx context.Context, kind wire.FlowKind, target wire.Ta
 		_ = tlsConn.Close()
 		return nil, wire.SetupError{Result: result}
 	}
-	var conn net.Conn = tlsConn
 	if kind == wire.FlowUDP {
-		conn = &uotConn{Conn: tlsConn}
+		return newLimitedPacketConn(&uotConn{Conn: tlsConn, socket: mode == wire.UDPSocket}, c.up, c.down), nil
 	}
-	return &limitedConn{Conn: conn, up: c.up, down: c.down}, nil
+	return newLimitedStreamConn(tlsConn, c.up, c.down), nil
 }
 
-func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.Target) (net.Conn, error) {
+func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode, target wire.Target) (net.Conn, error) {
 	conn, router, err := c.session(ctx)
 	if err != nil {
 		return nil, err
@@ -246,6 +268,8 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.T
 		c.failSession()
 		return nil, errors.New("nw3: authentication stream was not stream 0")
 	}
+	clearDeadline := armContextDeadline(ctx, st)
+	defer clearDeadline()
 	if first {
 		exp, err := connExporter(conn)
 		if err != nil {
@@ -257,9 +281,30 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.T
 			return nil, err
 		}
 	}
-	if err := wire.WriteFlowRequest(st, kind, target); err != nil {
+	if err := wire.WriteFlowRequestWithMode(st, kind, mode, target); err != nil {
 		_ = st.Close()
 		return nil, err
+	}
+	var flow *dgram.Flow
+	var id uint32
+	ready := false
+	if kind == wire.FlowUDP {
+		id, err = wire.UDPFlowID(st.ID(), false)
+		if err != nil {
+			_ = st.Close()
+			// Derived ids are exhausted. Stop this session after a bounded drain
+			// and let the next open dial a new one. There is no exhaustion frame.
+			go c.drainAndDrop(runtime.DefaultShutdownTimeout)
+			return nil, err
+		}
+		// Install the route before READY so an immediate peer datagram cannot
+		// race the control stream and be discarded.
+		flow = router.Register(id)
+		defer func() {
+			if !ready {
+				router.Unregister(id)
+			}
+		}()
 	}
 	br := bufio.NewReader(st)
 	result, err := wire.ReadSetupResult(br)
@@ -272,27 +317,20 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.T
 		_ = st.Close()
 		return nil, wire.SetupError{Result: result}
 	}
+	ready = true
+	clearDeadline()
 	rw := &streamConn{Reader: br, Stream: st, local: addr("quic-local"), remote: conn.RemoteAddr()}
 	if kind == wire.FlowTCP {
-		return &limitedConn{Conn: rw, up: c.up, down: c.down}, nil
+		return newLimitedStreamConn(rw, c.up, c.down), nil
 	}
-	id, err := wire.UDPFlowID(st.ID(), false)
-	if err != nil {
-		_ = st.Close()
-		// Derived ids are exhausted. Stop this session after a bounded drain
-		// and let the next open dial a new one. There is no exhaustion frame.
-		go c.drainAndDrop(runtime.DefaultShutdownTimeout)
-		return nil, err
-	}
-	flow := router.Register(id)
 	done := make(chan struct{})
-	pc := &udpConn{PacketConn: &dgram.PacketConn{Router: router, Flow: flow, Done: done}, st: st}
+	pc := &udpConn{PacketConn: &dgram.PacketConn{Router: router, Flow: flow, Done: done}, st: st, socket: mode == wire.UDPSocket}
 	go func() {
 		var b [1]byte
 		_, _ = br.Read(b[:])
 		_ = pc.Close()
 	}()
-	return &limitedConn{Conn: pc, up: c.up, down: c.down}, nil
+	return newLimitedPacketConn(pc, c.up, c.down), nil
 }
 
 // drainAndDrop stops admitting on this session, waits out a bounded drain,
@@ -366,6 +404,29 @@ func (c *Client) session(ctx context.Context) (qio.Conn, *dgram.Router, error) {
 	return conn, router, nil
 }
 
+// armContextDeadline bounds setup I/O by ctx and makes cancellation interrupt
+// an in-flight read or write immediately. The returned function disarms the
+// callback before clearing the stream deadline.
+func armContextDeadline(ctx context.Context, conn interface{ SetDeadline(time.Time) error }) func() {
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		close(done)
+	})
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if !stop() {
+				<-done
+			}
+			_ = conn.SetDeadline(time.Time{})
+		})
+	}
+}
+
 func exportTLS(state tls.ConnectionState) (wire.Exporter, error) {
 	var out wire.Exporter
 	b, err := state.ExportKeyingMaterial(wire.ExporterLabel, []byte{}, wire.ExporterLen)
@@ -408,52 +469,214 @@ func (c *streamConn) RemoteAddr() net.Addr       { return c.remote }
 type limitedConn struct {
 	net.Conn
 	up, down *flowio.Limiter
+	ctx      context.Context
+	cancel   context.CancelFunc
+	packet   bool
+}
+
+func newLimitedStreamConn(conn net.Conn, up, down *flowio.Limiter) *limitedConn {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &limitedConn{Conn: conn, up: up, down: down, ctx: ctx, cancel: cancel}
+}
+
+func newLimitedPacketConn(conn net.Conn, up, down *flowio.Limiter) *limitedConn {
+	c := newLimitedStreamConn(conn, up, down)
+	c.packet = true
+	return c
+}
+
+func (c *limitedConn) rateContext() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
 }
 
 func (c *limitedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
-		_ = c.down.WaitN(context.Background(), n)
+		if waitErr := c.down.WaitN(c.rateContext(), n); waitErr != nil {
+			return n, waitErr
+		}
 	}
 	return n, err
 }
 
-func (c *limitedConn) Write(p []byte) (int, error) {
-	if err := c.up.WaitN(context.Background(), len(p)); err != nil {
-		return 0, err
-	}
-	return c.Conn.Write(p)
+type packetValidator interface {
+	validPacket([]byte) bool
 }
 
-type uotConn struct{ net.Conn }
+func (c *limitedConn) WritePacket(p []byte) (bool, error) {
+	if validator, ok := c.Conn.(packetValidator); ok && !validator.validPacket(p) {
+		return false, nil
+	}
+	if err := c.up.WaitN(c.rateContext(), len(p)); err != nil {
+		return false, err
+	}
+	return flowio.WritePacket(c.Conn, p)
+}
 
-func (c *uotConn) Read(p []byte) (int, error) {
-	bp := bufpool.GetUDP()
-	defer bufpool.PutUDP(bp)
-	pkt, err := wire.ReadUoTInto(c.Conn, *bp)
+func (c *limitedConn) Write(p []byte) (int, error) {
+	if !c.packet {
+		if err := c.up.WaitN(c.rateContext(), len(p)); err != nil {
+			return 0, err
+		}
+		return c.Conn.Write(p)
+	}
+	sent, err := c.WritePacket(p)
 	if err != nil {
 		return 0, err
 	}
-	n := copy(p, pkt)
-	return n, nil
-}
-
-func (c *uotConn) Write(p []byte) (int, error) {
-	if err := wire.WriteUoT(c.Conn, p); err != nil {
-		return 0, err
+	if !sent {
+		return len(p), nil
 	}
 	return len(p), nil
 }
 
-type udpConn struct {
-	*dgram.PacketConn
-	st qio.Stream
+func (c *limitedConn) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return c.Conn.Close()
 }
 
-func (c *udpConn) Read(p []byte) (int, error) { return c.PacketConn.Read(p) }
+const uotFrameLen = 2 + wire.MaxUDPPacket
+
+var uotFramePool = sync.Pool{
+	New: func() any { return new([uotFrameLen]byte) },
+}
+
+type uotConn struct {
+	net.Conn
+	socket bool
+}
+
+func (c *uotConn) Read(p []byte) (int, error) {
+	bp := bufpool.GetUDP()
+	defer bufpool.PutUDP(bp)
+	for {
+		pkt, err := wire.ReadUoTInto(c.Conn, *bp)
+		if err != nil {
+			return 0, err
+		}
+		if c.socket {
+			if len(pkt) > wire.MaxUDPPacket {
+				continue
+			}
+			if _, _, err := wire.DecodeTarget(pkt); err != nil {
+				continue
+			}
+			if len(p) < len(pkt) {
+				return 0, io.ErrShortBuffer
+			}
+		}
+		return copy(p, pkt), nil
+	}
+}
+
+func (c *uotConn) validPacket(p []byte) bool {
+	if !c.socket {
+		return true
+	}
+	if len(p) > wire.MaxUDPPacket {
+		return false
+	}
+	_, _, err := wire.DecodeTarget(p)
+	return err == nil
+}
+
+func (c *uotConn) WritePacket(p []byte) (bool, error) {
+	if !c.validPacket(p) {
+		return false, nil
+	}
+	return writeUoTFrame(c.Conn, p)
+}
+
+func (c *uotConn) Write(p []byte) (int, error) {
+	sent, err := c.WritePacket(p)
+	if err != nil {
+		return 0, err
+	}
+	if !sent {
+		return len(p), nil
+	}
+	return len(p), nil
+}
+
+func writeUoTFrame(w io.Writer, p []byte) (bool, error) {
+	if len(p) > wire.MaxUDPPacket {
+		return false, wire.ErrDatagramTooLarge
+	}
+	bp := uotFramePool.Get().(*[uotFrameLen]byte)
+	defer uotFramePool.Put(bp)
+	frame := bp[:2+len(p)]
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(p)))
+	copy(frame[2:], p)
+	return flowio.WritePacket(w, frame)
+}
+
+type udpConn struct {
+	*dgram.PacketConn
+	st     qio.Stream
+	socket bool
+}
+
+func (c *udpConn) Read(p []byte) (int, error) {
+	for {
+		var pkt []byte
+		select {
+		case <-c.Done:
+			return 0, io.EOF
+		case <-c.Flow.Done():
+			return 0, io.EOF
+		case pkt = <-c.Flow.C:
+		}
+		if c.socket {
+			if len(pkt) > wire.MaxUDPPacket {
+				continue
+			}
+			if _, _, err := wire.DecodeTarget(pkt); err != nil {
+				continue
+			}
+			if len(p) < len(pkt) {
+				return 0, io.ErrShortBuffer
+			}
+		}
+		return copy(p, pkt), nil
+	}
+}
+
+func (c *udpConn) validPacket(p []byte) bool {
+	if !c.socket {
+		return true
+	}
+	if len(p) > wire.MaxUDPPacket {
+		return false
+	}
+	_, _, err := wire.DecodeTarget(p)
+	return err == nil
+}
+
+func (c *udpConn) WritePacket(p []byte) (bool, error) {
+	if !c.validPacket(p) {
+		return false, nil
+	}
+	sent, err := flowio.WritePacket(c.PacketConn, p)
+	if c.socket && (errors.Is(err, wire.ErrDatagramTooLarge) || errors.Is(err, wire.ErrFragmentLimit)) {
+		return false, nil
+	}
+	return sent, err
+}
+
 func (c *udpConn) Write(p []byte) (int, error) {
-	n, err := c.PacketConn.Write(p)
-	return n, err
+	sent, err := c.WritePacket(p)
+	if err != nil {
+		return 0, err
+	}
+	if !sent {
+		return len(p), nil
+	}
+	return len(p), nil
 }
 
 func (c *udpConn) Close() error {
@@ -469,5 +692,10 @@ func (c *udpConn) SetDeadline(t time.Time) error      { return c.st.SetDeadline(
 func (c *udpConn) SetReadDeadline(t time.Time) error  { return c.st.SetReadDeadline(t) }
 func (c *udpConn) SetWriteDeadline(t time.Time) error { return c.st.SetWriteDeadline(t) }
 
-// Ensure limitedConn is a net.Conn at compile time.
-var _ net.Conn = (*limitedConn)(nil)
+// Ensure the connection wrappers expose both stream and packet semantics.
+var (
+	_ net.Conn            = (*limitedConn)(nil)
+	_ flowio.PacketWriter = (*limitedConn)(nil)
+	_ flowio.PacketWriter = (*uotConn)(nil)
+	_ flowio.PacketWriter = (*udpConn)(nil)
+)

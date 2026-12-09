@@ -1,9 +1,15 @@
 package main
 
 import (
+	"net"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ohmycggk/nowhere-go/morph"
+	"github.com/ohmycggk/nowhere-go/runtime"
+	nw3wire "github.com/ohmycggk/nowhere-go/wire"
 )
 
 func TestValidateListenerKey(t *testing.T) {
@@ -107,14 +113,6 @@ func TestFingerprintShareLinkRejections(t *testing.T) {
 	if err := runFingerprint("nowhere://" + testListenerKey + ":pass@relay.example:2000?morph=1"); err == nil {
 		t.Fatal("password accepted on nw3 fingerprint")
 	}
-	if err := runFingerprint("nowhere://" + testListenerKey + "@relay.example:2000"); err == nil ||
-		err.Error() != "fingerprint requires morph=0 or morph=1" {
-		t.Fatalf("missing morph = %v", err)
-	}
-	if err := runFingerprint("nowhere://" + testListenerKey + "@relay.example:2000?grade=core"); err == nil ||
-		err.Error() != "fingerprint requires morph=0 or morph=1" {
-		t.Fatalf("grade without morph = %v", err)
-	}
 	if err := runFingerprint("nowhere://" + testListenerKey + "@relay.example:2000?morph=2&grade=core"); err == nil ||
 		err.Error() != "morph must be 0 or 1" {
 		t.Fatalf("invalid morph = %v", err)
@@ -135,6 +133,112 @@ func TestFingerprintShareLinkRejections(t *testing.T) {
 	if err := runFingerprint("nowhere://" + testListenerKey + "@relay.example:2000?net=udp&morph=1&grade=core"); err == nil ||
 		!strings.Contains(err.Error(), "NOW_MORPH_TCP_PRELUDE") {
 		t.Fatalf("invalid tcp prelude on fingerprint = %v", err)
+	}
+}
+
+func TestFingerprintShareLinkDefaults(t *testing.T) {
+	for _, query := range []string{"", "?net=udp", "?udp=target", "?udp=%ZZ", "?morph=0&morph=%ZZ"} {
+		link, err := parseFingerprintShareLink("nowhere://" + testListenerKey + "@relay.example:2000" + query)
+		if err != nil {
+			t.Fatalf("query %q rejected: %v", query, err)
+		}
+		if !link.nw3 || !link.endpoint.hasTCP() || link.grade != morph.GradeCore || link.cipher != morph.CipherAES {
+			t.Fatalf("query %q defaults = %+v", query, link)
+		}
+		wantMorph := query != "?morph=0&morph=%ZZ"
+		if link.morph != wantMorph {
+			t.Fatalf("query %q morph = %v, want %v", query, link.morph, wantMorph)
+		}
+	}
+}
+
+func TestFingerprintNW2ShareLinkMorphDefault(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{query: "?up=tcp", want: false},
+		{query: "?up=tcp&morph=0", want: false},
+		{query: "?up=tcp&morph=1", want: true},
+	} {
+		link, err := parseFingerprintShareLink("nowhere://" + testListenerKey + "@relay.example:2000" + tc.query)
+		if err != nil {
+			t.Fatalf("query %q rejected: %v", tc.query, err)
+		}
+		if link.nw3 || !link.endpoint.hasTCP() || link.morph != tc.want {
+			t.Fatalf("query %q link = %+v, want nw2 TCP morph=%v", tc.query, link, tc.want)
+		}
+	}
+}
+
+func TestNW3UDPQueryParsing(t *testing.T) {
+	key := "0123456789abcdef0123456789abcdef"
+	for _, scheme := range []string{"portal", "vector", "egress"} {
+		t.Run(scheme, func(t *testing.T) {
+			base := scheme + "://" + key + "@127.0.0.1:2000"
+			if scheme == "vector" {
+				base += "?in=127.0.0.1:1080"
+			}
+			sep := "?"
+			if scheme == "vector" {
+				sep = "&"
+			}
+			cfg, err := parseNW3(base+sep+"udp=target&udp=%ZZ", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.udp != nw3wire.UDPTarget {
+				t.Fatalf("udp = %v, want target", cfg.udp)
+			}
+			cfg, err = parseNW3(base+sep+"udp=socket&udp=target", true)
+			if err != nil || cfg.udp != nw3wire.UDPSocket {
+				t.Fatalf("first duplicate cfg=%+v err=%v", cfg, err)
+			}
+			for _, value := range []string{"", "quic", "Socket"} {
+				if _, err := parseNW3(base+sep+"udp="+value, true); err == nil || err.Error() != "udp must be socket or target" {
+					t.Fatalf("udp=%q error = %v", value, err)
+				}
+			}
+			if _, err := parseNW3(base+sep+"udp=%ZZ", true); err == nil {
+				t.Fatal("invalid udp percent encoding accepted")
+			}
+		})
+	}
+	if _, err := urlEdition("vector://" + key + "@127.0.0.1:2000?udp=socket"); err != nil {
+		t.Fatalf("udp did not select nw3: %v", err)
+	}
+	if _, err := urlEdition("vector://" + key + "@127.0.0.1:2000?up=tcp&udp=socket"); err == nil {
+		t.Fatal("nw2 and udp mixed options accepted")
+	}
+}
+
+func TestNW3DirectRuntimeAndSourcePolicy(t *testing.T) {
+	rt := runtime.Settings{TCPDialTimeout: 7 * time.Second, UDPDialTimeout: 9 * time.Second}
+	v4 := net.ParseIP("192.0.2.10")
+	v6 := net.ParseIP("2001:db8::10")
+	for _, tc := range []struct {
+		name     string
+		policy   dialPolicy
+		source4  net.IP
+		source6  net.IP
+		disable4 bool
+		disable6 bool
+	}{
+		{name: "auto", policy: dialPolicy{mode: dialLegacy}},
+		{name: "legacy v4", policy: dialPolicy{mode: dialLegacy, legacy: v4}, source4: v4, disable6: true},
+		{name: "legacy v6", policy: dialPolicy{mode: dialLegacy, legacy: v6}, source6: v6, disable4: true},
+		{name: "dual", policy: dialPolicy{mode: dialDualStack, v4: v4, v6: v6}, source4: v4, source6: v6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			direct := nw3Direct(tc.policy, rt)
+			if direct.TCPDialTimeout != rt.TCPDialTimeout || direct.UDPDialTimeout != rt.UDPDialTimeout {
+				t.Fatalf("timeouts = %v/%v", direct.TCPDialTimeout, direct.UDPDialTimeout)
+			}
+			if !direct.SourceAddr4.Equal(tc.source4) || !direct.SourceAddr6.Equal(tc.source6) ||
+				direct.DisableIPv4 != tc.disable4 || direct.DisableIPv6 != tc.disable6 {
+				t.Fatalf("direct = %+v", direct)
+			}
+		})
 	}
 }
 

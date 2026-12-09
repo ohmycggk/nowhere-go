@@ -7,15 +7,15 @@ import (
 )
 
 // Grade selects which transport bytes Morph masks below TLS and QUIC.
-// The zero value is GradeFull ("full"), matching the Nowhere 3.5 default.
+// The zero value is GradeCore ("core"), matching the Nowhere 3.6.1 default.
 type Grade uint8
 
 const (
-	// GradeFull masks all TLS stream and QUIC datagram bytes.
-	GradeFull Grade = iota
 	// GradeCore masks TLS Record headers and selected TLS and QUIC bytes
-	// per the Nowhere 3.5 Grade Extension.
-	GradeCore
+	// per the Nowhere 3.6.1 Grade Extension.
+	GradeCore Grade = iota
+	// GradeFull masks all TLS stream and QUIC datagram bytes.
+	GradeFull
 )
 
 const (
@@ -29,7 +29,7 @@ const (
 
 var errInvalidGrade = errors.New("grade must be full or core")
 
-// ParseGrade parses a Nowhere 3.5 Morph grade option ("full" or "core").
+// ParseGrade parses a Nowhere 3.6.1 Morph grade option ("full" or "core").
 // Values are case-sensitive; an empty or unrecognized string fails.
 func ParseGrade(value string) (Grade, error) {
 	switch value {
@@ -54,7 +54,7 @@ func (g Grade) String() string {
 	}
 }
 
-// Valid reports whether g is a supported Nowhere 3.5 Morph grade.
+// Valid reports whether g is a supported Nowhere 3.6.1 Morph grade.
 func (g Grade) Valid() bool {
 	return g == GradeFull || g == GradeCore
 }
@@ -135,7 +135,7 @@ func (s *recordState) apply(c *tcpCipher, offset uint64, data []byte, opening bo
 }
 
 // ApplyTCPCore masks or unmasks a complete TLS byte sequence starting at
-// stream offset 0 using Nowhere 3.5 Core Morph. dst and src must have the same
+// stream offset 0 using Nowhere 3.6.1 Core Morph. dst and src must have the same
 // length and may alias. Set opening to false when sealing plaintext and true
 // when recovering ciphertext.
 func ApplyTCPCore(c Cipher, directionKey *[32]byte, nonce *[12]byte, opening bool, dst, src []byte) error {

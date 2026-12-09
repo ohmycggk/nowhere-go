@@ -52,7 +52,7 @@ func TestURLEdition(t *testing.T) {
 		t.Fatal("nw2 and grade mixed options accepted")
 	}
 	cfg, err := parseNW3("portal://"+key+"@127.0.0.1:2000", true)
-	if err != nil || !cfg.morph || cfg.grade != morph.GradeFull || cfg.cipher != morph.CipherChaCha || cfg.endpoint.udp == nil {
+	if err != nil || !cfg.morph || cfg.grade != morph.GradeCore || cfg.cipher != morph.CipherAES || cfg.udp != nw3wire.UDPSocket || cfg.endpoint.udp == nil {
 		t.Fatalf("default nw3 portal %+v %v", cfg, err)
 	}
 	if len(mustServerALPN(t, cfg)) != 1 || mustServerALPN(t, cfg)[0] != nw3wire.ALPN {
@@ -218,7 +218,10 @@ func TestMorphQUICAndEgressAESAndMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	chachaKeys := morph.Derive([]byte(key))
+	chachaKeys, err := morph.DeriveWithOptions([]byte(key), morph.CipherChaCha, morph.GradeFull)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// QUIC Portal with AES-128-CTR + QUIC Egress with AES-128-CTR.
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -633,7 +636,7 @@ func TestServeNW3UDPCleansUpOnControlClose(t *testing.T) {
 		done <- serveNW3UDP(context.Background(), nil, srvConn, wire.Target{
 			Type: wire.TargetTypeIPv4,
 			Addr: netip.MustParseAddr("0.0.0.0"),
-		}, newLogger(logNone))
+		}, nw3wire.UDPSocket, time.Second, newLogger(logNone))
 	}()
 	// Read SOCKS5 UDP ASSOCIATE success reply (10 bytes for IPv4).
 	reply := make([]byte, 10)
@@ -930,21 +933,36 @@ func TestNW3QUICFlows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	uc, err := client.OpenUDP(flowCtx, uTarget)
+	uc, err := client.OpenUDP(flowCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer uc.Close()
-	if _, err := uc.Write([]byte("udp!")); err != nil {
+	body, err := nw3wire.AppendTarget(nil, uTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = append(body, "udp!"...)
+	if _, err := uc.Write(body); err != nil {
 		t.Fatal(err)
 	}
 	_ = uc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf = make([]byte, 65535)
 	n, err := uc.Read(buf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(buf[:n]) != "udp!" {
-		t.Fatalf("udp %q", buf[:n])
+	r := bytes.NewReader(buf[:n])
+	gotTarget, err := nw3wire.ReadTarget(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTarget != uTarget || string(payload) != "udp!" {
+		t.Fatalf("udp target=%v payload=%q", gotTarget, payload)
 	}
 }
 

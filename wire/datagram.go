@@ -8,16 +8,26 @@ import (
 	"time"
 )
 
+// MaxUDPPacket is the largest complete UDP datagram body accepted by the NW3
+// codecs, including the encoded target address in socket mode.
+const MaxUDPPacket = 65535
+
 const (
 	udpHeaderLen         = 4
 	udpFragmentHeaderLen = 12
-	udpPacketMax         = 65535
-	uotFrameMax          = 2 + udpPacketMax
+	uotFrameMax          = 2 + MaxUDPPacket
 
 	frameData      = 0
 	frameFragment  = 1
 	frameClose     = 2
 	frameTypeShift = 30
+)
+
+var (
+	// ErrDatagramTooLarge reports a UDP payload larger than MaxUDPPacket.
+	ErrDatagramTooLarge = errors.New("nw3: UDP payload too large")
+	// ErrFragmentLimit reports a packet requiring more than 255 fragments.
+	ErrFragmentLimit = errors.New("nw3: invalid fragment count")
 )
 
 var uotWritePool = sync.Pool{
@@ -43,8 +53,8 @@ func EncodeData(flowID uint32, payload []byte) ([]byte, error) {
 	if err := validateFlow(flowID); err != nil {
 		return nil, err
 	}
-	if len(payload) > udpPacketMax {
-		return nil, errors.New("nw3: UDP payload too large")
+	if len(payload) > MaxUDPPacket {
+		return nil, ErrDatagramTooLarge
 	}
 	out := make([]byte, udpHeaderLen+len(payload))
 	binary.BigEndian.PutUint32(out[:4], (uint32(frameData)<<frameTypeShift)|flowID)
@@ -69,11 +79,11 @@ func EncodePacket(flowID, packetID uint32, payload []byte, maxDatagram int) ([][
 	if err := validateFlow(flowID); err != nil {
 		return nil, err
 	}
-	if len(payload) > udpPacketMax {
-		return nil, errors.New("nw3: UDP payload too large")
+	if len(payload) > MaxUDPPacket {
+		return nil, ErrDatagramTooLarge
 	}
 	if maxDatagram < udpHeaderLen {
-		return nil, errors.New("nw3: DATAGRAM limit has no payload capacity")
+		return nil, ErrDatagramTooLarge
 	}
 	if len(payload) <= maxDatagram-udpHeaderLen {
 		frame, err := EncodeData(flowID, payload)
@@ -87,11 +97,14 @@ func EncodePacket(flowID, packetID uint32, payload []byte, maxDatagram int) ([][
 	}
 	capacity := maxDatagram - udpFragmentHeaderLen
 	if capacity <= 0 {
-		return nil, errors.New("nw3: DATAGRAM limit has no fragment payload capacity")
+		return nil, ErrDatagramTooLarge
 	}
 	count := (len(payload) + capacity - 1) / capacity
-	if count < 2 || count > 255 {
+	if count < 2 {
 		return nil, errors.New("nw3: invalid fragment count")
+	}
+	if count > 255 {
+		return nil, ErrFragmentLimit
 	}
 	frames := make([][]byte, 0, count)
 	for index := 0; index < count; index++ {
@@ -130,8 +143,8 @@ func DecodeDatagram(input []byte) (Datagram, error) {
 	switch frameType {
 	case frameData:
 		payload := input[udpHeaderLen:]
-		if len(payload) > udpPacketMax {
-			return Datagram{}, errors.New("nw3: UDP payload too large")
+		if len(payload) > MaxUDPPacket {
+			return Datagram{}, ErrDatagramTooLarge
 		}
 		return Datagram{Type: frameData, FlowID: flowID, Payload: payload}, nil
 	case frameClose:
@@ -185,8 +198,8 @@ func validateFragment(index, count byte, total uint16, payload []byte) error {
 // WriteUoT writes one length-prefixed UDP payload in a single Write call using
 // a pooled frame buffer. Zero length is an empty datagram.
 func WriteUoT(w io.Writer, payload []byte) error {
-	if len(payload) > udpPacketMax {
-		return errors.New("nw3: UDP payload too large")
+	if len(payload) > MaxUDPPacket {
+		return ErrDatagramTooLarge
 	}
 	bp := uotWritePool.Get().(*[]byte)
 	defer uotWritePool.Put(bp)

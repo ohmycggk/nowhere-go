@@ -12,6 +12,13 @@ import (
 )
 
 func TestParseCipher(t *testing.T) {
+	if CipherAES != 0 || CipherChaCha != 1 {
+		t.Fatalf("cipher values = AES:%d ChaCha:%d, want 0/1", CipherAES, CipherChaCha)
+	}
+	var zero Cipher
+	if zero != CipherAES {
+		t.Fatalf("zero Cipher = %s, want aes", zero)
+	}
 	if got, err := ParseCipher("chacha"); err != nil || got != CipherChaCha || got.String() != "chacha" || !got.Valid() {
 		t.Fatalf("chacha = %v %v", got, err)
 	}
@@ -233,6 +240,7 @@ func TestTCPRetriesChangedInputAfterShortWriteAndError(t *testing.T) {
 			conn := &tcpConn{
 				Conn:        inner,
 				cipher:      c,
+				grade:       GradeFull,
 				readKey:     keys.TCPS2C,
 				writeKey:    keys.TCPC2S,
 				nonce:       nonce,
@@ -282,6 +290,7 @@ func TestAESLimitsEachTCPDirection(t *testing.T) {
 	stream := &tcpConn{
 		Conn:        clientSide,
 		cipher:      CipherAES,
+		grade:       GradeFull,
 		readKey:     keys.TCPS2C,
 		writeKey:    keys.TCPC2S,
 		nonce:       nonce,

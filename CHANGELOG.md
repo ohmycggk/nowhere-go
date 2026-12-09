@@ -12,29 +12,113 @@ and all clients.
 
 ### Changed
 
-- Protocol baseline is Nowhere 3.5.0 (`000008d143d44688e9ed92363bd7fb1061f2cf06`).
+- Protocol baseline is Nowhere 3.6.1 (`00000a0f5706767a4a8dc2f662934ec4af282df6`).
+  NW3 now uses Addressed UDP Socket Flows: the UDP request is the single byte
+  `01`, and every UoT or QUIC datagram body is `Address || Payload` with a
+  65,535-byte limit. TCP requests remain `00 || Target`.
+- `morph.Cipher` and `morph.Grade` zero values are now `CipherAES` and
+  `GradeCore`. `morph.Derive` defaults to AES-128-CTR + Core, and
+  `DeriveWithCipher` defaults to Core. `ApplyDatagram` remains explicitly Full.
+- `vector.Config`, `portal.Config`, and `egress.Config` accept `UDPMode`;
+  the zero value is `UDPSocket`. `cmd/nowhere` exposes `udp=socket|target`
+  with `socket` as the default and `target` as the explicit v3.5 compatibility
+  mode. UDP mode is not negotiated and must match on every hop.
+- `vector.Client.OpenUDP(ctx)` now opens an addressed Socket Flow.
+  `OpenUDPTarget(ctx, target)` and `Upstream.DialUDP(ctx, target)` retain the
+  fixed-target request and bare-payload format. `portal.Upstream` and the
+  Egress upstream interface now also require `OpenUDP(ctx)`.
+- Added the optional `flowio.PacketWriter` result interface so relays can
+  distinguish a consumed packet drop from successful forwarding while preserving
+  the existing `net.Conn.Write` compatibility behavior.
+- `wire.WriteFlowRequest` / `ReadFlowRequest` default to the v3.6 UDP request
+  shape. Mode-aware helpers preserve the target format explicitly.
+- `portal.Direct` now provides dual-stack unconnected UDP, optional source and
+  family policy, configurable timeouts/resolver, and a 64-entry per-Flow LRU
+  domain endpoint cache. `cmd/nowhere` reuses it for Portal and Egress.
+- UDP forwarding drops invalid addresses, oversize bodies, fragment-limit
+  failures, and per-target delivery failures without ending the Flow. UoT
+  truncation, control shutdown, transport failure, and idle timeout still end
+  the Flow. UDP idle timeout refreshes on successful traffic in both directions.
+- Portal Egress bridges now apply upload/download limits in the correct
+  direction, including QUIC-to-QUIC bridging, and honor `udp_idle_timeout`.
+- SOCKS5 Socket mode uses one addressed Association per Flow, preserves Domain
+  reply addresses, discards fragmented frames, and monitors the control
+  connection. Vector opens one lazy Socket Flow per SOCKS UDP Association and
+  rebuilds it after upstream termination.
+- `fingerprint` no longer requires an explicit `morph` option and defaults to
+  TCP/TLS with `morph=1&grade=core&cipher=aes`; `net=udp` still inspects TCP/TLS.
+- Refreshed only NW3 vector provenance metadata and `UPSTREAM.lock`; vector
+  payloads and the NW2 lock/generated constants are unchanged.
+- The CLI version is 3.6.1.
+
+### Fixed
+
+- Distinguished consumed UDP packet drops from successful sends so invalid,
+  unresolvable, oversized, fragment-limited, and undeliverable packets no longer
+  refresh UDP idle timers as if they had been forwarded.
+- Applied `NOW_FLOW_SETUP_TIMEOUT` across Vector TLS/QUIC Flow setup and bounded
+  Egress TLS/QUIC registration and QUIC FlowStart reads.
+- Closed claimed TLS Egress slots on every claim exit, including FlowStart write
+  failure, so standby goroutines cannot leak until server shutdown.
+- Made `portal.Direct.SetWriteDeadline` bound domain resolution and wake blocked
+  lookups when the deadline changes.
+- Made SOCKS UDP control EOF, unexpected data, and parent cancellation promptly
+  close active NW3 Flows and unblock relay readers/writers.
+- Used `NOW_TCP_DIAL_TIMEOUT` / `NOW_UDP_DIAL_TIMEOUT` for Portal network outlet
+  dials while retaining `NOW_FLOW_SETUP_TIMEOUT` for Egress setup.
+- Enforced NW3 vector provenance in `nowhere-check`, pinned the NW3 protocol hash
+  in tests, and completed the Morph source list in the vector manifest.
+- Fixed the UoT frame buffer boundary so 65,534/65,535-byte packets no longer
+  panic, and preserved partial TCP write counts through `limitedConn`.
+- Restored the NW2 fingerprint default of Morph disabled while keeping NW3
+  default Morph enabled with Core/AES.
+- Classified Winsock transient errors explicitly on Windows and narrowed Unix
+  transient receive handling to the Rust `udp_packet_error` set.
+- Made Direct treat per-packet send errors, short writes, and single-family
+  close races as dropped datagrams while preserving fatal whole-Flow errors.
+- Enlarged SOCKS UDP receive buffers to include the three-byte header and made
+  CLI/SOCKS receive loops ignore transient UDP errors.
+- Made invalid DATAGRAM capacities return droppable sentinel errors, subtracted
+  overhead consistently, and translated quic-go DATAGRAM-too-large errors.
+- Avoided resetting Direct write deadlines for every QUIC UDP packet and removed
+  an unused non-Egress Portal setup timer.
+
+### Breaking API changes
+
+- `vector.Client.OpenUDP` no longer takes a target; use `OpenUDP` for Socket
+  mode or `OpenUDPTarget` for target mode.
+- Custom `portal.Upstream` and Egress upstream implementations must add
+  `OpenUDP(ctx) (net.Conn, error)`.
+- UDP `wire.WriteFlowRequest` / `ReadFlowRequest` now use the v3.6 single-byte
+  request; callers that need v3.5 target semantics must use the mode-aware API.
+
+## v3.5.0 - 2026-11-26
+
+### Changed
+
+- Protocol baseline was Nowhere 3.5.0 (`000008d143d44688e9ed92363bd7fb1061f2cf06`).
   NW3 Core framing, ALPN `nw3`, AuthFrame, FlowStart, SetupResult, and the
-  authenticated TCP/UDP Prelude envelopes are unchanged.
+  authenticated TCP/UDP Prelude envelopes were unchanged.
 - Added the Morph Grade Extension (`morph.Grade`: `GradeFull` default,
   `GradeCore` for Core Morph) across `morph`, `portal`, `vector`, `egress`, and
   `cmd/nowhere` (`grade=full|core` independent of `morph=0|1` and
   `cipher=chacha|aes`):
-  - Core Morph TCP masks every 5-byte TLS Record header and passes through only
+  - Core Morph TCP masked every 5-byte TLS Record header and passed through only
     outer content type `23` with legacy version `0x0303` and big-endian payload
     length `<= 18432`, advancing absolute stream offsets (and Cipher limits)
     across skipped bytes and committing only accepted prefixes on partial writes.
-  - Core Morph QUIC/UDP masks the entire datagram when the high bit (`0x80`) is
-    set or length is `<= 41` bytes, and masks `[0, 25)` and `[len-16, len)` at
+  - Core Morph QUIC/UDP masked the entire datagram when the high bit (`0x80`) was
+    set or length was `<= 41` bytes, and masked `[0, 25)` and `[len-16, len)` at
     absolute datagram offsets for short headers over 41 bytes.
 - Aligned `cmd/nowhere` and client constructors with Nowhere 3.5.0 validation:
-  `grade` and `cipher` validate even when `morph=0`, `fingerprint` requires an
+  `grade` and `cipher` validated even when `morph=0`, `fingerprint` required an
   explicit `morph=0` or `morph=1` on `nw3` share links, and Morph-enabled
-  TCP/UDP clients validate `NOW_MORPH_TCP_PRELUDE` / `NOW_MORPH_UDP_PRELUDE`
+  TCP/UDP clients validated `NOW_MORPH_TCP_PRELUDE` / `NOW_MORPH_UDP_PRELUDE`
   according to their active carrier before network access.
 - Added Core Morph conformance vectors in `testdata/vectors/nw3/grade.json`,
   wired `checkNW3Grade` into `nowhere-check`, and regenerated `UPSTREAM.lock`
   (`protocol_sha256` and `vector_tree_sha256`).
-- The CLI version is 3.5.0.
+- The CLI version was 3.5.0.
 
 ## v3.4.0 - 2026-11-25
 

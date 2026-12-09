@@ -148,10 +148,16 @@ func (c *nw3Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 func (c *nw3Conn) SendDatagram(b []byte) error {
-	err := c.c.SendDatagram(b)
+	return classifyDatagramError(c.c.SendDatagram(b), &c.maxData)
+}
+
+func classifyDatagramError(err error, maxData *atomic.Int64) error {
 	var tooLarge *quic.DatagramTooLargeError
-	if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
-		c.maxData.Store(tooLarge.MaxDatagramPayloadSize)
+	if errors.As(err, &tooLarge) {
+		if maxData != nil && tooLarge.MaxDatagramPayloadSize > 0 {
+			maxData.Store(tooLarge.MaxDatagramPayloadSize)
+		}
+		return wire.ErrDatagramTooLarge
 	}
 	return err
 }

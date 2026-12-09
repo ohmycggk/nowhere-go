@@ -12,6 +12,13 @@ import (
 )
 
 func TestParseGrade(t *testing.T) {
+	if GradeCore != 0 || GradeFull != 1 {
+		t.Fatalf("grade values = Core:%d Full:%d, want 0/1", GradeCore, GradeFull)
+	}
+	var zero Grade
+	if zero != GradeCore {
+		t.Fatalf("zero Grade = %s, want core", zero)
+	}
 	if got, err := ParseGrade("full"); err != nil || got != GradeFull || got.String() != "full" || !got.Valid() {
 		t.Fatalf("full = %v %v", got, err)
 	}
@@ -60,6 +67,44 @@ func TestParseGrade(t *testing.T) {
 	srv := WrapTCPServer(serverPipe, keys)
 	if _, err := srv.Read(make([]byte, 8)); !errors.Is(err, errInvalidGrade) {
 		t.Fatalf("WrapTCPServer invalid grade = %v, want errInvalidGrade", err)
+	}
+}
+
+func TestApplyDatagramAlwaysUsesFullGrade(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	var nonce [nonceLen]byte
+	for i := range nonce {
+		nonce[i] = byte(i + 7)
+	}
+	plain := make([]byte, 64)
+	for i := range plain {
+		plain[i] = byte(i)
+	}
+	plain[0] = 0x40
+	for _, c := range []Cipher{CipherAES, CipherChaCha} {
+		t.Run(c.String(), func(t *testing.T) {
+			got := make([]byte, len(plain))
+			if err := ApplyDatagram(c, &key, &nonce, got, plain); err != nil {
+				t.Fatal(err)
+			}
+			full := make([]byte, len(plain))
+			if err := ApplyDatagramWithGrade(c, GradeFull, false, &key, &nonce, full, plain); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, full) {
+				t.Fatal("ApplyDatagram did not select GradeFull")
+			}
+			core := make([]byte, len(plain))
+			if err := ApplyDatagramWithGrade(c, GradeCore, false, &key, &nonce, core, plain); err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(got, core) {
+				t.Fatal("test datagram does not distinguish Full from Core")
+			}
+		})
 	}
 }
 

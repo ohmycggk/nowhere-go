@@ -1,6 +1,8 @@
 package portal
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,10 +11,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +59,7 @@ func TestTLSEcho(t *testing.T) {
 					Certificates: []tls.Certificate{cert},
 				},
 				Upstream: Direct{},
+				UDPMode:  wire.UDPTarget,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -79,6 +85,7 @@ func TestTLSEcho(t *testing.T) {
 					var d net.Dialer
 					return d.DialContext(ctx, "tcp", addr)
 				},
+				UDPMode: wire.UDPTarget,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -112,7 +119,7 @@ func TestTLSEcho(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			uc, err := client.OpenUDP(flowCtx, uTarget)
+			uc, err := client.OpenUDPTarget(flowCtx, uTarget)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -130,6 +137,67 @@ func TestTLSEcho(t *testing.T) {
 				t.Fatalf("udp %q", ubuf[:n])
 			}
 		})
+	}
+}
+
+func TestTLSUDPSocketEcho(t *testing.T) {
+	_, port := udpEchoServer(t)
+	target, err := wire.NewIPTarget(netip.MustParseAddr("127.0.0.1"), mustPort(t, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := testCert(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	key := "0123456789abcdef0123456789abcdef"
+	srv, err := New(Config{
+		SharedKey: key,
+		TLS:       &tls.Config{Certificates: []tls.Certificate{cert}},
+		Upstream:  Direct{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+	client, err := vector.New(vector.Config{
+		SharedKey:   key,
+		MorphCipher: morph.CipherChaCha,
+		MorphGrade:  morph.GradeFull,
+		PortalAddr:  ln.Addr().String(),
+		TLS:         &tls.Config{InsecureSkipVerify: true, ServerName: "nowhere"},
+		DialTCP: func(ctx context.Context, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", addr)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flowCtx, cancelFlow := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelFlow()
+	conn, err := client.OpenUDP(flowCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	body, err := wire.AppendTarget(nil, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = append(body, "pong"...)
+	if n, err := conn.Write(body); n != len(body) || err != nil {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	buf := make([]byte, len(body))
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err := conn.Read(buf)
+	if err != nil || !bytes.Equal(buf[:n], body) {
+		t.Fatalf("Read = %x, %v; want %x", buf[:n], err, body)
 	}
 }
 
@@ -245,6 +313,85 @@ func TestTLSEgressEcho(t *testing.T) {
 				t.Fatalf("got %q", buf)
 			}
 		})
+	}
+}
+
+type tlsClaimWriteConn struct {
+	net.Conn
+	writes     atomic.Int32
+	registered chan struct{}
+	once       sync.Once
+}
+
+func (c *tlsClaimWriteConn) Write(p []byte) (int, error) {
+	if c.writes.Add(1) == 1 {
+		c.once.Do(func() { close(c.registered) })
+		return len(p), nil
+	}
+	return 0, errors.New("FlowStart write failed")
+}
+
+func TestTLSEgressClaimWriteFailureUnblocksStandby(t *testing.T) {
+	srv, err := New(Config{
+		SharedKey: "0123456789abcdef0123456789abcdef",
+		TLS:       &tls.Config{Certificates: []tls.Certificate{testCert(t)}},
+		Egress:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, remote := net.Pipe()
+	defer remote.Close()
+	conn := &tlsClaimWriteConn{Conn: local, registered: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	standbyDone := make(chan struct{})
+	go func() {
+		defer close(standbyDone)
+		srv.serveEgressTLS(ctx, conn, bufio.NewReader(conn))
+	}()
+	select {
+	case <-conn.registered:
+	case <-time.After(time.Second):
+		t.Fatal("Egress did not write its registration result")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		srv.reg.mu.Lock()
+		queued := srv.reg.count
+		srv.reg.mu.Unlock()
+		if queued == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Egress did not enter standby")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	clientLocal, clientRemote := net.Pipe()
+	defer clientRemote.Close()
+	target, _ := wire.NewIPTarget(netip.MustParseAddr("127.0.0.1"), 80)
+	viaDone := make(chan struct{})
+	go func() {
+		defer close(viaDone)
+		srv.serveViaEgress(ctx, wire.FlowTCP, target, &pipe{Reader: clientLocal, write: clientLocal, closer: clientLocal}, nil, 0)
+	}()
+	if res, err := wire.ReadSetupResult(clientRemote); err != nil || res != wire.SetupDialFailed {
+		t.Fatalf("setup result = %v, %v; want DIAL_FAILED", res, err)
+	}
+	select {
+	case <-viaDone:
+	case <-time.After(time.Second):
+		t.Fatal("serveViaEgress did not finish after FlowStart write failure")
+	}
+	select {
+	case <-standbyDone:
+	case <-time.After(time.Second):
+		t.Fatal("TLS Egress standby remained blocked after claim write failure")
+	}
+	if got := conn.writes.Load(); got != 2 {
+		t.Fatalf("TLS writes = %d, want registration plus FlowStart", got)
 	}
 }
 

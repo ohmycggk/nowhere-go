@@ -15,8 +15,10 @@ const (
 	atypDomain = 0x03
 	atypIPv6   = 0x04
 
-	domainLenMax = 253
-	targetMaxLen = 1 + 1 + domainLenMax + 2
+	domainLenMax  = 253
+	targetIPv4Len = 1 + 4 + 2
+	targetIPv6Len = 1 + 16 + 2
+	targetMaxLen  = 1 + 1 + domainLenMax + 2
 )
 
 // Target is a SOCKS-shaped destination. Port zero is invalid.
@@ -124,25 +126,120 @@ func ReadTarget(r io.Reader) (Target, error) {
 	}
 }
 
-// WriteFlowRequest writes FlowStart and Target.
+// DecodeTarget decodes one target prefix and reports how many bytes it consumed.
+// Trailing payload is left untouched. Target validation is identical to
+// ReadTarget, including nonzero ports and rejection of IPv4-mapped IPv6.
+func DecodeTarget(input []byte) (Target, int, error) {
+	if len(input) == 0 {
+		return Target{}, 0, errors.New("nw3: missing address type")
+	}
+	switch input[0] {
+	case atypIPv4:
+		if len(input) < targetIPv4Len {
+			return Target{}, 0, errors.New("nw3: truncated IPv4 target")
+		}
+		addr, ok := netip.AddrFromSlice(input[1:5])
+		if !ok {
+			return Target{}, 0, errors.New("nw3: invalid ipv4 target")
+		}
+		target, err := NewIPTarget(addr, binary.BigEndian.Uint16(input[5:7]))
+		if err != nil {
+			return Target{}, 0, err
+		}
+		return target, targetIPv4Len, nil
+	case atypIPv6:
+		if len(input) < targetIPv6Len {
+			return Target{}, 0, errors.New("nw3: truncated IPv6 target")
+		}
+		addr, ok := netip.AddrFromSlice(input[1:17])
+		if !ok {
+			return Target{}, 0, errors.New("nw3: invalid ipv6 target")
+		}
+		target, err := NewIPTarget(addr, binary.BigEndian.Uint16(input[17:19]))
+		if err != nil {
+			return Target{}, 0, err
+		}
+		return target, targetIPv6Len, nil
+	case atypDomain:
+		if len(input) < 2 {
+			return Target{}, 0, errors.New("nw3: truncated domain length")
+		}
+		n := int(input[1])
+		if n == 0 || n > domainLenMax {
+			return Target{}, 0, errors.New("nw3: invalid domain length")
+		}
+		encodedLen := 1 + 1 + n + 2
+		if len(input) < encodedLen {
+			return Target{}, 0, errors.New("nw3: truncated domain target")
+		}
+		target, err := NewDomainTarget(string(input[2:2+n]), binary.BigEndian.Uint16(input[2+n:encodedLen]))
+		if err != nil {
+			return Target{}, 0, err
+		}
+		return target, encodedLen, nil
+	default:
+		return Target{}, 0, fmt.Errorf("nw3: unknown address type %d", input[0])
+	}
+}
+
+// WriteFlowRequest writes a v3.6 socket-mode FlowStart request. TCP requests
+// include Target; UDP socket requests are exactly the single FlowStart byte.
 func WriteFlowRequest(w io.Writer, kind FlowKind, target Target) error {
-	if err := WriteFlowStart(w, kind); err != nil {
-		return err
+	return WriteFlowRequestWithMode(w, kind, UDPSocket, target)
+}
+
+// WriteFlowRequestWithMode writes one FlowStart request. TCP always includes
+// Target and ignores mode after validating it. UDP socket mode ignores target;
+// UDP target mode preserves the legacy FlowStart || Target request shape.
+func WriteFlowRequestWithMode(w io.Writer, kind FlowKind, mode UDPMode, target Target) error {
+	if !mode.Valid() {
+		return errInvalidUDPMode
 	}
-	buf, err := AppendTarget(nil, target)
-	if err != nil {
-		return err
+	var request []byte
+	switch kind {
+	case FlowTCP:
+		var err error
+		request, err = AppendTarget([]byte{byte(FlowTCP)}, target)
+		if err != nil {
+			return err
+		}
+	case FlowUDP:
+		if mode == UDPSocket {
+			request = []byte{byte(FlowUDP)}
+			break
+		}
+		var err error
+		request, err = AppendTarget([]byte{byte(FlowUDP)}, target)
+		if err != nil {
+			return err
+		}
+	default:
+		return errors.New("nw3: invalid FlowStart reserved bits")
 	}
-	_, err = w.Write(buf)
+	_, err := w.Write(request)
 	return err
 }
 
-// ReadFlowRequest reads FlowStart and Target. ok is false on a clean EOF
-// before FlowStart (QUIC authentication-only stream).
+// ReadFlowRequest reads a v3.6 socket-mode FlowStart request. ok is false on a
+// clean EOF before FlowStart (QUIC authentication-only stream). UDP socket
+// requests return a zero Target without reading ahead.
 func ReadFlowRequest(r io.Reader) (FlowKind, Target, bool, error) {
+	return ReadFlowRequestWithMode(r, UDPSocket)
+}
+
+// ReadFlowRequestWithMode reads one request using the explicit mode. TCP always
+// reads Target and ignores mode after validating it. UDP target mode reads the
+// legacy Target; UDP socket mode stops after FlowStart.
+func ReadFlowRequestWithMode(r io.Reader, mode UDPMode) (FlowKind, Target, bool, error) {
+	if !mode.Valid() {
+		return 0, Target{}, false, errInvalidUDPMode
+	}
 	kind, ok, err := ReadFlowStart(r)
 	if err != nil || !ok {
 		return 0, Target{}, ok, err
+	}
+	if kind == FlowUDP && mode == UDPSocket {
+		return kind, Target{}, true, nil
 	}
 	target, err := ReadTarget(r)
 	if err != nil {

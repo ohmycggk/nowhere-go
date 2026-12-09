@@ -11,14 +11,14 @@ import (
 )
 
 // Cipher selects the Morph wire-masking algorithm. The zero value is
-// CipherChaCha (ChaCha20-IETF), matching the Nowhere 3.5 default.
+// CipherAES (AES-128-CTR), matching the Nowhere 3.6.1 default.
 type Cipher uint8
 
 const (
-	// CipherChaCha masks TLS and QUIC wire images with ChaCha20-IETF.
-	CipherChaCha Cipher = iota
 	// CipherAES masks TLS and QUIC wire images with AES-128-CTR.
-	CipherAES
+	CipherAES Cipher = iota
+	// CipherChaCha masks TLS and QUIC wire images with ChaCha20-IETF.
+	CipherChaCha
 )
 
 const (
@@ -34,7 +34,7 @@ var (
 	errNotBootstrapped = errors.New("nw3: Morph TCP stream not bootstrapped")
 )
 
-// ParseCipher parses a Nowhere 3.5 Morph cipher option ("chacha" or "aes").
+// ParseCipher parses a Nowhere 3.6.1 Morph cipher option ("chacha" or "aes").
 // Values are case-sensitive; an empty or unrecognized string fails.
 func ParseCipher(value string) (Cipher, error) {
 	switch value {
@@ -59,7 +59,7 @@ func (c Cipher) String() string {
 	}
 }
 
-// Valid reports whether c is a supported Nowhere 3.5 Morph cipher.
+// Valid reports whether c is a supported Nowhere 3.6.1 Morph cipher.
 func (c Cipher) Valid() bool {
 	return c == CipherChaCha || c == CipherAES
 }
@@ -237,7 +237,7 @@ func aesCTRApplyAt(block cipher.Block, baseIV [aes.BlockSize]byte, offset uint64
 	}
 }
 
-// ApplyTCPAt XORs src into dst using the Nowhere 3.5 Morph TCP cipher at the
+// ApplyTCPAt XORs src into dst using the Nowhere 3.6.1 Morph TCP cipher at the
 // given byte offset. dst and src must have the same length and may alias.
 func ApplyTCPAt(c Cipher, directionKey *[32]byte, nonce *[12]byte, offset uint64, dst, src []byte) error {
 	if len(dst) != len(src) {
@@ -257,15 +257,16 @@ func ApplyTCPAt(c Cipher, directionKey *[32]byte, nonce *[12]byte, offset uint64
 	return nil
 }
 
-// ApplyDatagram XORs src into dst using the Nowhere 3.5 Full Morph UDP cipher
-// for one datagram and its 12-byte nonce. dst and src must have the same
-// length and may alias.
+// ApplyDatagram XORs src into dst using the Nowhere 3.6.1 Full Morph UDP cipher
+// for one datagram and its 12-byte nonce. It always selects GradeFull,
+// independently of the Grade zero value. dst and src must have the same length
+// and may alias.
 func ApplyDatagram(c Cipher, directionKey *[32]byte, nonce *[12]byte, dst, src []byte) error {
 	return ApplyDatagramWithGrade(c, GradeFull, false, directionKey, nonce, dst, src)
 }
 
 // ApplyDatagramWithGrade masks or unmasks one UDP datagram using the selected
-// Nowhere 3.5 Morph cipher and grade. dst and src must have the same length
+// Nowhere 3.6.1 Morph cipher and grade. dst and src must have the same length
 // and may alias. Set opening to false when sealing plaintext and true when
 // recovering ciphertext.
 func ApplyDatagramWithGrade(c Cipher, g Grade, opening bool, directionKey *[32]byte, nonce *[12]byte, dst, src []byte) error {

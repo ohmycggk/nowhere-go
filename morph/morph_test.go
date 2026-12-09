@@ -19,6 +19,45 @@ func TestDeriveMatchesRustVector(t *testing.T) {
 	assertHex(t, keys.TCPS2C[:], "190cfc4c689b24d4bfc8431f46d9f2d1bcbf6222eed612a3ea12d04ff4e4af8c")
 	assertHex(t, keys.UDPC2S[:], "20221bde5d70b44211a22c7e62967945d7d85bcde0d17a3b28d1fa686f8e5c1f")
 	assertHex(t, keys.UDPS2C[:], "78938ee9245028e7de63ac27b0ab64c68df2961a2cf39da1394f0f242bf8b389")
+	if keys.Cipher != CipherAES || keys.Grade != GradeCore {
+		t.Fatalf("Derive defaults = %s/%s, want aes/core", keys.Cipher, keys.Grade)
+	}
+}
+
+func TestDeriveWithCipherDefaultsToCore(t *testing.T) {
+	for _, c := range []Cipher{CipherAES, CipherChaCha} {
+		t.Run(c.String(), func(t *testing.T) {
+			keys, err := DeriveWithCipher([]byte("0123456789abcdef0123456789abcdef"), c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if keys.Cipher != c || keys.Grade != GradeCore {
+				t.Fatalf("DeriveWithCipher = %s/%s, want %s/core", keys.Cipher, keys.Grade, c)
+			}
+		})
+	}
+}
+
+func TestDeriveWithOptionsPreservesSelection(t *testing.T) {
+	sharedKey := []byte("0123456789abcdef0123456789abcdef")
+	defaults := Derive(sharedKey)
+	for _, c := range []Cipher{CipherAES, CipherChaCha} {
+		for _, g := range []Grade{GradeCore, GradeFull} {
+			t.Run(c.String()+"/"+g.String(), func(t *testing.T) {
+				keys, err := DeriveWithOptions(sharedKey, c, g)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if keys.Cipher != c || keys.Grade != g {
+					t.Fatalf("DeriveWithOptions = %s/%s, want %s/%s", keys.Cipher, keys.Grade, c, g)
+				}
+				if keys.TCPC2S != defaults.TCPC2S || keys.TCPS2C != defaults.TCPS2C ||
+					keys.UDPC2S != defaults.UDPC2S || keys.UDPS2C != defaults.UDPS2C {
+					t.Fatal("DeriveWithOptions changed KDF output")
+				}
+			})
+		}
+	}
 }
 
 func TestTCPRoundTrip(t *testing.T) {
@@ -523,6 +562,7 @@ func wrapTCPClientPolicy(conn net.Conn, keys Keys, policy preludePolicy) (net.Co
 	return &tcpConn{
 		Conn:        conn,
 		cipher:      keys.Cipher,
+		grade:       keys.Grade,
 		readKey:     keys.TCPS2C,
 		writeKey:    keys.TCPC2S,
 		nonce:       nonce,

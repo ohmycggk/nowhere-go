@@ -18,6 +18,20 @@ import (
 	"github.com/ohmycggk/nowhere-go/wire"
 )
 
+const (
+	nw3UpstreamVersion = "3.6.1"
+	nw3UpstreamCommit  = "00000a0f5706767a4a8dc2f662934ec4af282df6"
+)
+
+var nw3ProvenanceFiles = []string{
+	"manifest.json",
+	"vectors.json",
+	"morph.json",
+	"prelude.json",
+	"cipher.json",
+	"grade.json",
+}
+
 // nw3Vectors is the provenance-annotated export of
 // Nowhere/src/tests/protocol/vectors.json.
 type nw3Vectors struct {
@@ -76,6 +90,9 @@ type nw3MorphRow struct {
 // CheckNW3Dir validates the nw3 corpus under dir. Returns the number of cases
 // checked (each auth/flow/stream/morph row counts once).
 func CheckNW3Dir(dir string) (int, error) {
+	if err := checkNW3Provenance(dir); err != nil {
+		return 0, err
+	}
 	n := 0
 	for _, c := range []struct {
 		name string
@@ -94,6 +111,28 @@ func CheckNW3Dir(dir string) (int, error) {
 		n += count
 	}
 	return n, nil
+}
+
+func checkNW3Provenance(dir string) error {
+	for _, name := range nw3ProvenanceFiles {
+		path := filepath.Join(dir, name)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var meta struct {
+			UpstreamVersion string `json:"upstream_version"`
+			UpstreamCommit  string `json:"upstream_commit"`
+		}
+		if err := unmarshal(raw, path, &meta); err != nil {
+			return err
+		}
+		if meta.UpstreamVersion != nw3UpstreamVersion || meta.UpstreamCommit != nw3UpstreamCommit {
+			return fmt.Errorf("%s: provenance %s/%s, want %s/%s", path,
+				meta.UpstreamVersion, meta.UpstreamCommit, nw3UpstreamVersion, nw3UpstreamCommit)
+		}
+	}
+	return nil
 }
 
 func checkNW3Vectors(path string) (int, error) {

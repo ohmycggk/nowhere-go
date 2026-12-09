@@ -1,11 +1,11 @@
 {
   "protocol": "nw3",
-  "upstream_version": "3.5.0",
-  "upstream_commit": "000008d143d44688e9ed92363bd7fb1061f2cf06",
+  "upstream_version": "3.6.1",
+  "upstream_commit": "00000a0f5706767a4a8dc2f662934ec4af282df6",
   "upstream_path": "Nowhere/docs/grade.md",
   "exporter_version": "nowhere-vector-export/6",
   "notes": [
-    "Derived from Nowhere v3.5.0 Grade Extension (docs/grade.md) using the pinned shared key and nonce from cipher.json.",
+    "Derived from Nowhere v3.5.0 Grade Extension (docs/grade.md) using the pinned shared key and nonce from cipher.json, revalidated unchanged at v3.6.1.",
     "Core Morph TCP masks every 5-byte TLS record header and passes through only [23, 3, 3] payloads with big-endian length <= 18432 while advancing the absolute stream offset.",
     "Core Morph UDP masks the entire datagram when the first byte has bit 0x80 set or length <= 41, and otherwise masks [0, 25) and [len-16, len) at their absolute datagram offsets."
   ],

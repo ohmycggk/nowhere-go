@@ -123,6 +123,8 @@ func (r *Router) Unregister(id uint32) {
 func (r *Router) MaxDatagramSize() int { return r.conn.MaxDatagramSize() }
 
 // Send encodes one payload and writes it without blocking the caller on a peer flow.
+// Encoding errors, including wire sentinel errors, are returned unchanged before
+// any frame is sent.
 func (r *Router) Send(id uint32, payload []byte) error {
 	n := r.pkt.Add(1)
 	if n == 0 {
@@ -136,7 +138,7 @@ func (r *Router) Send(id uint32, payload []byte) error {
 	r.mu.Lock()
 	overhead := r.overhead
 	r.mu.Unlock()
-	if overhead > 0 && max > overhead {
+	if overhead > 0 {
 		max -= overhead
 	}
 	frames, err := wire.EncodePacket(id, n, payload, max)

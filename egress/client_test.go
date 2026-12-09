@@ -62,9 +62,12 @@ func (p *blockingUDPPeer) SetReadDeadline(time.Time) error  { return nil }
 func (p *blockingUDPPeer) SetWriteDeadline(time.Time) error { return nil }
 
 type stubUpstream struct {
-	tcpPeer net.Conn
-	udpPeer net.Conn
-	err     error
+	tcpPeer      net.Conn
+	udpPeer      net.Conn
+	err          error
+	lastTarget   wire.Target
+	openUDPCalls atomic.Int32
+	dialUDPCalls atomic.Int32
 }
 
 func (u *stubUpstream) DialTCP(context.Context, wire.Target) (net.Conn, error) {
@@ -79,7 +82,17 @@ func (u *stubUpstream) DialTCP(context.Context, wire.Target) (net.Conn, error) {
 	return local, nil
 }
 
-func (u *stubUpstream) DialUDP(context.Context, wire.Target) (net.Conn, error) {
+func (u *stubUpstream) DialUDP(_ context.Context, target wire.Target) (net.Conn, error) {
+	u.dialUDPCalls.Add(1)
+	u.lastTarget = target
+	if u.err != nil {
+		return nil, u.err
+	}
+	return u.udpPeer, nil
+}
+
+func (u *stubUpstream) OpenUDP(context.Context) (net.Conn, error) {
+	u.openUDPCalls.Add(1)
 	if u.err != nil {
 		return nil, u.err
 	}
@@ -137,9 +150,9 @@ type stubQIOStream struct {
 	closeCount atomic.Int32
 }
 
-func (s *stubQIOStream) ID() uint64          { return s.id }
-func (s *stubQIOStream) CloseWrite() error   { return s.Conn.Close() }
-func (s *stubQIOStream) Close() error        { s.closeCount.Add(1); return s.Conn.Close() }
+func (s *stubQIOStream) ID() uint64        { return s.id }
+func (s *stubQIOStream) CloseWrite() error { return s.Conn.Close() }
+func (s *stubQIOStream) Close() error      { s.closeCount.Add(1); return s.Conn.Close() }
 
 func TestServeOneClosesClientOnWriteSetupResultFailureAndRelayEnd(t *testing.T) {
 	rt, err := nwruntime.Load(testServiceKey, false)
@@ -203,11 +216,6 @@ func TestRelayQUICUnblocksPeerWithoutReadDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := wire.NewIPTarget(netip.MustParseAddr("127.0.0.1"), 53)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	peer := newBlockingUDPPeer()
 	qconn := &stubQIOConn{max: 1200, in: make(chan []byte, 4)}
 	router := dgram.NewRouter(qconn, 64)
@@ -217,10 +225,11 @@ func TestRelayQUICUnblocksPeerWithoutReadDeadline(t *testing.T) {
 
 	local, remote := net.Pipe()
 	st := &stubQIOStream{Conn: local, id: 1}
-	s := newSession(Config{SharedKey: testServiceKey, Upstream: &stubUpstream{udpPeer: peer}}, creds, rt)
+	upstream := &stubUpstream{udpPeer: peer}
+	s := newSession(Config{SharedKey: testServiceKey, Upstream: upstream}, creds, rt)
 
 	var req bytes.Buffer
-	if err := wire.WriteFlowRequest(&req, wire.FlowUDP, target); err != nil {
+	if err := wire.WriteFlowRequestWithMode(&req, wire.FlowUDP, wire.UDPSocket, wire.Target{}); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -274,5 +283,11 @@ func TestRelayQUICUnblocksPeerWithoutReadDeadline(t *testing.T) {
 	}
 	if st.closeCount.Load() == 0 {
 		t.Fatal("business stream was not closed")
+	}
+	if got := upstream.openUDPCalls.Load(); got != 1 {
+		t.Fatalf("OpenUDP calls = %d, want 1", got)
+	}
+	if got := upstream.dialUDPCalls.Load(); got != 0 {
+		t.Fatalf("DialUDP calls = %d, want 0 in socket mode", got)
 	}
 }

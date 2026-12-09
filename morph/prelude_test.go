@@ -490,7 +490,12 @@ func TestReleaseAuthenticatedRestoresLingerOnlyBeforeDeadline(t *testing.T) {
 
 func TestLegacyReceiverConsumesAuthenticatedPrelude(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
-	keys := Derive([]byte("0123456789abcdef0123456789abcdef"))
+	// This legacy receiver fixture speaks the former ChaCha20-IETF/Full
+	// configuration, so select it explicitly rather than relying on zero values.
+	keys, err := DeriveWithOptions([]byte("0123456789abcdef0123456789abcdef"), CipherChaCha, GradeFull)
+	if err != nil {
+		t.Fatal(err)
+	}
 	hello := minimalClientHello()
 	errCh := make(chan error, 1)
 	go func() {
@@ -632,7 +637,15 @@ func nonceFor(counter uint64) [nonceLen]byte {
 
 func encryptHello(keys Keys, nonce [nonceLen]byte, hello []byte) []byte {
 	out := append([]byte(nil), hello...)
-	chacha20.XORKeyStreamAt(out, out, &keys.TCPC2S, &nonce, 0)
+	var err error
+	if keys.Grade == GradeCore {
+		err = ApplyTCPCore(keys.Cipher, &keys.TCPC2S, &nonce, false, out, out)
+	} else {
+		err = ApplyTCPAt(keys.Cipher, &keys.TCPC2S, &nonce, 0, out, out)
+	}
+	if err != nil {
+		panic(err)
+	}
 	return out
 }
 

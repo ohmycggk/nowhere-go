@@ -17,6 +17,7 @@ import (
 
 	"github.com/ohmycggk/nowhere-go/dgram"
 	"github.com/ohmycggk/nowhere-go/qio"
+	nwruntime "github.com/ohmycggk/nowhere-go/runtime"
 	"github.com/ohmycggk/nowhere-go/wire"
 )
 
@@ -72,7 +73,6 @@ func TestServeFlowRejectsUDPWithoutDatagrams(t *testing.T) {
 	}
 }
 
-
 type blockingUDPConn struct {
 	closed     chan struct{}
 	closeOnce  sync.Once
@@ -114,8 +114,9 @@ func (c *blockingUDPConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *blockingUDPConn) SetWriteDeadline(time.Time) error { return nil }
 
 type stubPortalUpstream struct {
-	tcp net.Conn
-	udp net.Conn
+	tcp  net.Conn
+	udp  net.Conn
+	open net.Conn
 }
 
 func (u stubPortalUpstream) DialTCP(context.Context, wire.Target) (net.Conn, error) {
@@ -129,6 +130,10 @@ func (u stubPortalUpstream) DialTCP(context.Context, wire.Target) (net.Conn, err
 
 func (u stubPortalUpstream) DialUDP(context.Context, wire.Target) (net.Conn, error) {
 	return u.udp, nil
+}
+
+func (u stubPortalUpstream) OpenUDP(context.Context) (net.Conn, error) {
+	return u.open, nil
 }
 
 type dgramFeedConn struct {
@@ -182,20 +187,15 @@ func TestServeFlowQUICUDPUnblocksPeerWithoutReadDeadline(t *testing.T) {
 	srv, err := New(Config{
 		SharedKey: "0123456789abcdef0123456789abcdef",
 		TLS:       &tls.Config{Certificates: []tls.Certificate{testCert(t)}},
-		Upstream:  stubPortalUpstream{udp: peer},
+		Upstream:  stubPortalUpstream{open: peer},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := wire.NewIPTarget(netip.MustParseAddr("127.0.0.1"), 53)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	local, remote := net.Pipe()
 	st := &trackingStream{Conn: local, id: 0}
 	var req bytes.Buffer
-	if err := wire.WriteFlowRequest(&req, wire.FlowUDP, target); err != nil {
+	if err := wire.WriteFlowRequestWithMode(&req, wire.FlowUDP, wire.UDPSocket, wire.Target{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -280,14 +280,15 @@ func TestBridgeUoTClosesOnExit(t *testing.T) {
 	quicLocal, quicRemote := net.Pipe()
 	defer quicRemote.Close()
 
+	flow := router.Register(11)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		bridgeUoT(
 			&pipe{Reader: tlsTracked, write: tlsTracked, closer: tlsTracked},
-			router, 11,
+			router, flow,
 			&pipe{Reader: quicLocal, write: quicLocal, closer: quicLocal},
-			nil, nil, false,
+			nil, nil, false, 0,
 		)
 	}()
 
@@ -396,6 +397,86 @@ func TestServeTCPClosesUnderlyingConn(t *testing.T) {
 		t.Fatal("underlying TCP connection Close() was not called")
 	}
 	_ = rawCli.Close()
+}
+
+type dialBudgetUpstream struct {
+	budgets chan time.Duration
+}
+
+func (u *dialBudgetUpstream) capture(ctx context.Context) {
+	deadline, _ := ctx.Deadline()
+	u.budgets <- time.Until(deadline)
+}
+func (u *dialBudgetUpstream) DialTCP(ctx context.Context, _ wire.Target) (net.Conn, error) {
+	u.capture(ctx)
+	return nil, errors.New("dial failed")
+}
+func (u *dialBudgetUpstream) DialUDP(ctx context.Context, _ wire.Target) (net.Conn, error) {
+	u.capture(ctx)
+	return nil, errors.New("dial failed")
+}
+func (u *dialBudgetUpstream) OpenUDP(ctx context.Context) (net.Conn, error) {
+	u.capture(ctx)
+	return nil, errors.New("dial failed")
+}
+
+func TestServeFlowDialBudgetSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		kind         wire.FlowKind
+		mode         wire.UDPMode
+		tcpTimeout   time.Duration
+		udpTimeout   time.Duration
+		callerBudget time.Duration
+		want         time.Duration
+	}{
+		{name: "tcp", kind: wire.FlowTCP, mode: wire.UDPSocket, tcpTimeout: 300 * time.Millisecond, udpTimeout: 700 * time.Millisecond, want: 300 * time.Millisecond},
+		{name: "udp socket", kind: wire.FlowUDP, mode: wire.UDPSocket, tcpTimeout: 300 * time.Millisecond, udpTimeout: 500 * time.Millisecond, want: 500 * time.Millisecond},
+		{name: "udp target", kind: wire.FlowUDP, mode: wire.UDPTarget, tcpTimeout: 300 * time.Millisecond, udpTimeout: 700 * time.Millisecond, want: 700 * time.Millisecond},
+		{name: "caller deadline wins", kind: wire.FlowTCP, mode: wire.UDPSocket, tcpTimeout: 400 * time.Millisecond, udpTimeout: 700 * time.Millisecond, callerBudget: 100 * time.Millisecond, want: 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &dialBudgetUpstream{budgets: make(chan time.Duration, 1)}
+			srv := &Server{
+				up:      upstream,
+				udpMode: tc.mode,
+				rt: nwruntime.Settings{
+					FlowSetupTimeout: 5 * time.Second,
+					TCPDialTimeout:   tc.tcpTimeout,
+					UDPDialTimeout:   tc.udpTimeout,
+				},
+			}
+			local, remote := net.Pipe()
+			defer remote.Close()
+			ctx := context.Background()
+			cancel := func() {}
+			if tc.callerBudget > 0 {
+				ctx, cancel = context.WithTimeout(ctx, tc.callerBudget)
+			}
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				srv.serveFlow(ctx, tc.kind, wire.Target{}, &pipe{Reader: local, write: local, closer: local}, nil, 0, true)
+			}()
+			if res, err := wire.ReadSetupResult(remote); err != nil || res != wire.SetupDialFailed {
+				t.Fatalf("setup result = %v, %v", res, err)
+			}
+			select {
+			case budget := <-upstream.budgets:
+				if budget <= 0 || budget > tc.want+100*time.Millisecond || budget < tc.want-100*time.Millisecond {
+					t.Fatalf("dial budget = %v, want about %v", budget, tc.want)
+				}
+			default:
+				t.Fatal("upstream did not receive a dial context")
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("serveFlow did not finish")
+			}
+		})
+	}
 }
 
 func TestAdmitReleaseDeletesZeroCountKeys(t *testing.T) {

@@ -1,6 +1,8 @@
 // Package morph is the Nowhere 3 keyed transform below TLS and QUIC.
 // Key derivation uses HMAC with the root label "nowhere/nw3/morph". It does
-// not call the Nowhere 2 Morph KDF.
+// not call the Nowhere 2 Morph KDF. The zero-value configuration is AES-128-CTR
+// with Core Morph, matching the Nowhere 3.6.1 default. ApplyDatagram remains
+// Full Morph so its established cipher vectors are unchanged.
 //
 // A Morph TCP connection starts with a 64-byte prelude and a 12-byte nonce.
 // Since Nowhere 3.2 that prelude must authenticate a Vector identity and a
@@ -53,7 +55,7 @@ var udpMaskPool = sync.Pool{
 // share one Vector prelude identity and one Portal replay registry. Keys
 // constructed field by field have neither and cannot send or accept an
 // authenticated Morph TCP prelude. The zero values of Cipher and Grade select
-// ChaCha20-IETF and Full Morph.
+// AES-128-CTR and Core Morph, matching the Nowhere 3.6.1 defaults.
 type Keys struct {
 	TCPC2S [32]byte
 	TCPS2C [32]byte
@@ -64,7 +66,7 @@ type Keys struct {
 	state  *preludeState
 }
 
-// Derive builds Morph keys using the default ChaCha20-IETF cipher and Full
+// Derive builds Morph keys using the default AES-128-CTR cipher and Core
 // Morph grade. sharedKey is the same raw text used for authentication.
 func Derive(sharedKey []byte) Keys {
 	root := hmacSHA256([]byte(morphRootSalt), sharedKey)
@@ -73,19 +75,19 @@ func Derive(sharedKey []byte) Keys {
 		TCPS2C: expand(root, "tcp s2c"),
 		UDPC2S: expand(root, "udp c2s"),
 		UDPS2C: expand(root, "udp s2c"),
-		Cipher: CipherChaCha,
-		Grade:  GradeFull,
+		Cipher: CipherAES,
+		Grade:  GradeCore,
 		state:  newPreludeState(root),
 	}
 }
 
-// DeriveWithCipher builds Morph keys using the selected cipher and Full Morph
+// DeriveWithCipher builds Morph keys using the selected cipher and Core Morph
 // grade.
 func DeriveWithCipher(sharedKey []byte, c Cipher) (Keys, error) {
-	return DeriveWithOptions(sharedKey, c, GradeFull)
+	return DeriveWithOptions(sharedKey, c, GradeCore)
 }
 
-// DeriveWithOptions builds Morph keys using the selected Nowhere 3.5 cipher
+// DeriveWithOptions builds Morph keys using the selected Nowhere 3.6.1 cipher
 // and masking grade.
 func DeriveWithOptions(sharedKey []byte, c Cipher, g Grade) (Keys, error) {
 	if !c.Valid() {
