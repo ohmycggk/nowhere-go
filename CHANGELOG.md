@@ -8,7 +8,41 @@ release.
 A wire-protocol baseline change requires a lockstep upgrade of the Rust Portal
 and all clients.
 
-## Unreleased
+## v3.7.1
+
+### Changed
+
+- Protocol baseline is Nowhere 3.7.1
+  (`00000dfec4f1c6529f9aa26b32895cc1a274d551`); NW3 Core framing is unchanged.
+- Native Vector TLS now enables Ember by default (`vector.Config.Ember`). Ember
+  shares a bounded FIFO of authenticated TLS 1.3 standby connections between TCP
+  and UDP, with demand credit, per-connection setup deadlines, a 27-second TTL,
+  exponential failure backoff, one cold retry after an invalid claimed request,
+  publication-scoped invalidation, and bounded background/socket cleanup.
+- QUIC publishes a newly authenticated session immediately after the first
+  AuthFrame and FlowStart instead of waiting for its SetupResult. Concurrent
+  flows reuse it in parallel; pre-confirmation cancellation drains the session,
+  while post-confirmation failures affect only their own stream and UDP route.
+- Core Morph TCP writes use vectored header/payload output at clean TLS-record
+  boundaries, including correct record and stream-offset accounting on partial
+  writes. UDP target decoding and single-frame DATAGRAM encoding allocate less.
+- IPv4-mapped IPv6 targets are accepted and preserved by the NW3 target codec,
+  matching Rust; Direct dials them through the IPv4 family.
+- The CLI version is 3.7.1. Native Vector probes disable Ember.
+
+### Fixed
+
+- Backported the complete v3.6.2 transport fixes: validate Egress socket-UDP
+  target prefixes before forwarding, drain a QUIC Egress registration when its
+  UDP stream IDs are exhausted, preserve already-ready UDP routes during drain,
+  promptly release TCP streams when the underlying QUIC connection closes,
+  retry transient Portal accept errors, and verify TLS UoT packet writes leave
+  no buffered bytes behind.
+- `probe` now appends a sanitized `Reason` for `TRANSPORT_FAILED` and
+  `CLEANUP_FAILED`, distinguishing dial timeouts, EOF, TLS/certificate/pin,
+  handshake, and protocol failures without exposing secrets.
+
+## v3.6.1
 
 ### Changed
 

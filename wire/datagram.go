@@ -57,9 +57,20 @@ func EncodeData(flowID uint32, payload []byte) ([]byte, error) {
 		return nil, ErrDatagramTooLarge
 	}
 	out := make([]byte, udpHeaderLen+len(payload))
-	binary.BigEndian.PutUint32(out[:4], (uint32(frameData)<<frameTypeShift)|flowID)
-	copy(out[4:], payload)
+	EncodeDataInto(out, flowID, payload)
 	return out, nil
+}
+
+// ValidateFlowID reports whether id is a legal NW3 UDP flow identifier.
+func ValidateFlowID(id uint32) error { return validateFlow(id) }
+
+// EncodeDataInto encodes one DATA frame into dst, which must have length
+// udpHeaderLen+len(payload). It performs no validation or allocation. Keeping
+// the four-byte header write here lets DATAGRAM senders avoid a temporary
+// [][]byte while preserving one canonical encoding implementation.
+func EncodeDataInto(dst []byte, flowID uint32, payload []byte) {
+	binary.BigEndian.PutUint32(dst[:udpHeaderLen], (uint32(frameData)<<frameTypeShift)|flowID)
+	copy(dst[udpHeaderLen:], payload)
 }
 
 // EncodeClose encodes a 4-byte CLOSE frame.

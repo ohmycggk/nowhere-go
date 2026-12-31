@@ -250,6 +250,93 @@ func TestQUICRegistrationTimeoutIncludesRegistrationRead(t *testing.T) {
 	}
 }
 
+type orderedRegistrationStream struct {
+	*registrationQIOStream
+	mu     sync.Mutex
+	events []string
+	read   bool
+}
+
+func (s *orderedRegistrationStream) Read(p []byte) (int, error) {
+	if !s.read {
+		s.read = true
+		return copy(p, []byte{byte(wire.RegistrationAccepted)}), nil
+	}
+	return 0, io.EOF
+}
+
+func (s *orderedRegistrationStream) SetDeadline(t time.Time) error {
+	s.mu.Lock()
+	if t.IsZero() {
+		s.events = append(s.events, "clear")
+	} else {
+		s.events = append(s.events, "arm")
+	}
+	s.mu.Unlock()
+	return s.registrationQIOStream.SetDeadline(t)
+}
+
+func (s *orderedRegistrationStream) Close() error {
+	s.mu.Lock()
+	s.events = append(s.events, "close")
+	s.mu.Unlock()
+	return s.registrationQIOStream.Close()
+}
+
+func (s *orderedRegistrationStream) recordedEvents() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.events...)
+}
+
+type orderedRegistrationConn struct {
+	*registrationQIOConn
+	stream *orderedRegistrationStream
+}
+
+func (c *orderedRegistrationConn) OpenStream(context.Context) (qio.Stream, error) {
+	return c.stream, nil
+}
+
+func (c *orderedRegistrationConn) AcceptStream(context.Context) (qio.Stream, error) {
+	<-c.stream.done
+	return nil, net.ErrClosed
+}
+
+func TestQUICRegistrationClearsDeadlineBeforeCancelAndClose(t *testing.T) {
+	rt, err := nwruntime.Load(testServiceKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.HandshakeTimeout = time.Second
+	creds, err := wire.NewCredentials(testServiceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := &orderedRegistrationStream{registrationQIOStream: newRegistrationQIOStream()}
+	conn := &orderedRegistrationConn{
+		registrationQIOConn: &registrationQIOConn{stream: stream.registrationQIOStream},
+		stream:              stream,
+	}
+	s := newSession(Config{
+		SharedKey: testServiceKey,
+		DialQUIC:  func(context.Context) (qio.Conn, error) { return conn, nil },
+		Upstream:  &stubUpstream{},
+	}, creds, rt)
+	if err := s.quicOnce(context.Background()); err == nil {
+		t.Fatal("quicOnce succeeded without a business stream")
+	}
+	events := stream.recordedEvents()
+	if len(events) < 3 || events[0] != "arm" || events[1] != "clear" || events[2] != "close" {
+		t.Fatalf("registration events = %v, want arm, clear, close", events)
+	}
+	for i, event := range events {
+		if i > 2 && (event == "arm" || event == "clear") {
+			t.Fatalf("deadline changed after stream close: %v", events)
+		}
+	}
+}
+
 type readDeadlineStream struct {
 	*stubQIOStream
 	mu           sync.Mutex
@@ -350,6 +437,113 @@ func TestServeStreamFlowStartTimeoutAndDeadlineClear(t *testing.T) {
 			t.Fatal("serveStream did not finish")
 		}
 	})
+}
+
+// TestTLSStandbyCancellationClosesConnection guards the context.AfterFunc that
+// interrupts the fixed 120s standby read. It also keeps cancellation from being
+// reported to the Portal as an invalid FlowStart.
+func TestTLSStandbyCancellationClosesConnection(t *testing.T) {
+	cert := egressTimeoutCertificate(t)
+	creds, err := wire.NewCredentials(testServiceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := nwruntime.Load(testServiceKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.HandshakeTimeout = time.Second
+	rt.ServiceCooldown = time.Millisecond
+	local, remote := net.Pipe()
+	defer remote.Close()
+	accepted := make(chan struct{})
+	serverDone := make(chan error, 1)
+	go func() {
+		conn := tls.Server(remote, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{wire.ALPN},
+		})
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.Handshake(); err != nil {
+			serverDone <- err
+			return
+		}
+		exp, err := exportTLS(conn.ConnectionState())
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		if _, err := wire.ReadAuthFrame(conn, creds, wire.AuthTLS, exp); err != nil {
+			serverDone <- err
+			return
+		}
+		if err := wire.WriteRegistrationResult(conn, wire.RegistrationAccepted); err != nil {
+			serverDone <- err
+			return
+		}
+		close(accepted)
+		_, _, ok, err := wire.ReadFlowRequest(conn)
+		if err == nil && !ok {
+			// Cancellation must close standby, not answer it with
+			// SetupInvalidRequest before closing.
+			var unexpected [1]byte
+			if n, _ := conn.Read(unexpected[:]); n != 0 {
+				err = errors.New("Portal received an unexpected response during cancellation")
+			}
+		} else if err == nil {
+			err = errors.New("Portal received a FlowStart during cancellation")
+		}
+		serverDone <- err
+	}()
+
+	s := newSession(Config{
+		SharedKey:  testServiceKey,
+		PortalAddr: "unused",
+		TLS: &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         "nowhere",
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			NextProtos:         []string{wire.ALPN},
+		},
+		DialTCP:     func(context.Context, string) (net.Conn, error) { return local, nil },
+		Upstream:    &stubUpstream{},
+		MorphCipher: 0,
+		MorphGrade:  0,
+	}, creds, rt)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() { done <- s.tlsOnce(ctx) }()
+	select {
+	case <-accepted:
+	case replacements := <-done:
+		t.Fatalf("tlsOnce exited before cancellation with %d replacements", replacements)
+	case <-time.After(2 * time.Second):
+		t.Fatal("TLS registration did not reach standby")
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case replacements := <-done:
+		if replacements != 0 {
+			t.Fatalf("tlsOnce replacements = %d, want 0", replacements)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("TLS standby did not honor context cancellation")
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("TLS standby cancellation took %v, want less than 1s", elapsed)
+	}
+	select {
+	case err := <-serverDone:
+		if err != nil {
+			t.Fatalf("Portal observed cancellation as a FlowStart or response: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Portal did not observe the cancelled TLS connection close")
+	}
 }
 
 func egressTimeoutCertificate(t *testing.T) tls.Certificate {

@@ -41,10 +41,10 @@ func TestDefaultLockIsNowhere3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lock.Version != "3.6.1" || lock.Commit != "00000a0f5706767a4a8dc2f662934ec4af282df6" {
+	if lock.Version != "3.7.1" || lock.Commit != "00000dfec4f1c6529f9aa26b32895cc1a274d551" {
 		t.Fatalf("UPSTREAM.lock = %s %s", lock.Version, lock.Commit)
 	}
-	const wantProtocol = "442a60f1700a0123a4e4fb97ea20e8270c97f5e0db0ec4ec31333fe4f52653fe"
+	const wantProtocol = "ce597af200632c68c443d05522f872b801ce217b51a949fa192db44e1ceb0500"
 	if lock.ProtocolSHA256 != wantProtocol {
 		t.Fatalf("nw3 protocol hash = %s, want %s", lock.ProtocolSHA256, wantProtocol)
 	}

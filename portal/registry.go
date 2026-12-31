@@ -18,11 +18,16 @@ type egressSlot struct {
 	tlsConn net.Conn
 	router  *dgram.Router
 	tls     bool
-	expires time.Time
-	reader  io.Reader
-	dead    chan struct{}
-	once    sync.Once
-	owned   bool
+	// draining is protected by registry.mu. It retires only this FIFO
+	// registration; existing flows keep their streams and routes alive.
+	draining  bool
+	expires   time.Time
+	reader    io.Reader
+	dead      chan struct{}
+	once      sync.Once
+	owned     bool
+	drained   chan struct{}
+	drainOnce sync.Once
 
 	timerMu sync.Mutex
 	timer   *time.Timer
@@ -159,6 +164,10 @@ func (r *registry) releasePending() {
 // at that instant. Activity does not move the deadline.
 func (r *registry) push(slot *egressSlot) {
 	r.mu.Lock()
+	if slot.draining || slot.owned || !slot.alive() {
+		r.mu.Unlock()
+		return
+	}
 	r.pushBackLocked(slot)
 	r.cond.Broadcast()
 	r.mu.Unlock()
@@ -211,10 +220,27 @@ func (r *registry) expire(slot *egressSlot) bool {
 	return r.take(slot, true)
 }
 
+// drain atomically retires a registration without closing its connection.
+// In-flight flows continue, while subsequent claims select another Egress.
+// A drained slot can never be pushed back into the FIFO.
+func (r *registry) drain(slot *egressSlot) {
+	if slot == nil {
+		return
+	}
+	r.mu.Lock()
+	slot.draining = true
+	r.removeLocked(slot)
+	if slot.drained != nil {
+		slot.drainOnce.Do(func() { close(slot.drained) })
+	}
+	r.cond.Broadcast()
+	r.mu.Unlock()
+}
+
 func (r *registry) tryClaimLocked() (*egressSlot, bool, bool) {
 	for r.count > 0 {
 		slot, _ := r.popFrontLocked()
-		if !slot.alive() || slot.owned {
+		if !slot.alive() || slot.owned || slot.draining {
 			continue
 		}
 		if slot.tls {

@@ -288,7 +288,7 @@ func TestBridgeUoTClosesOnExit(t *testing.T) {
 			&pipe{Reader: tlsTracked, write: tlsTracked, closer: tlsTracked},
 			router, flow,
 			&pipe{Reader: quicLocal, write: quicLocal, closer: quicLocal},
-			nil, nil, false, 0,
+			nil, nil, false, false, 0,
 		)
 	}()
 

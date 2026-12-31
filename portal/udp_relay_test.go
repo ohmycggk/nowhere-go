@@ -449,7 +449,7 @@ func TestRelayUoTPairLimiterDirectionAndBodyAccounting(t *testing.T) {
 		relayUoTPair(
 			&pipe{Reader: leftLocal, write: leftLocal, closer: leftLocal},
 			&pipe{Reader: rightLocal, write: rightLocal, closer: rightLocal},
-			up, down, 0,
+			up, down, false, 0,
 		)
 	}()
 	body := bytes.Repeat([]byte("x"), 60000)
@@ -495,7 +495,7 @@ func TestBridgeUDPLimiterDirectionAndBodyAccounting(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		bridgeUDP(from, left, &pipe{Reader: fromLocal, write: fromLocal, closer: fromLocal}, to, right, &pipe{Reader: toLocal, write: toLocal, closer: toLocal}, up, down, 0)
+		bridgeUDP(from, left, &pipe{Reader: fromLocal, write: fromLocal, closer: fromLocal}, to, right, &pipe{Reader: toLocal, write: toLocal, closer: toLocal}, up, down, false, 0)
 	}()
 	body := bytes.Repeat([]byte("x"), 60000)
 	left.C <- body

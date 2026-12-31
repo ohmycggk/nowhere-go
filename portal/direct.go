@@ -104,7 +104,13 @@ func (d Direct) dialTarget(ctx context.Context, target wire.Target, network stri
 		if err != nil {
 			return nil, err
 		}
-		return dial(ctx, network+directFamilySuffix(family), net.JoinHostPort(host, port), local)
+		dialHost := host
+		if family == directFamily4 {
+			// directIPFamily classifies IPv4-mapped IPv6 as IPv4. Keep the
+			// Target representation intact, but dial its unmapped IPv4 form.
+			dialHost = ip.To4().String()
+		}
+		return dial(ctx, network+directFamilySuffix(family), net.JoinHostPort(dialHost, port), local)
 	}
 
 	addrs, err := d.resolver().LookupIPAddr(ctx, host)
@@ -224,7 +230,7 @@ func directTargetHost(target wire.Target) (string, error) {
 		return "", errors.New("nowhere-go: zero target port")
 	}
 	if target.IsIP() {
-		if target.Host != "" || target.Addr.Is4In6() {
+		if target.Host != "" {
 			return "", errors.New("nowhere-go: invalid IP target")
 		}
 		return target.Addr.String(), nil

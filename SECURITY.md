@@ -2,11 +2,11 @@
 
 ## Supported versions
 
-Security fixes are provided for the current Nowhere 3.6.1 baseline recorded in
+Security fixes are provided for the current Nowhere 3.7.1 baseline recorded in
 `UPSTREAM.lock` and for the latest Nowhere 2 line pinned in `UPSTREAM-nw2.lock`.
 The v2.0 and older lines are unsupported after host adapters migrate.
 
-The 3.6.1 Morph TCP replay registry is process memory only. It limits a tagged
+The 3.7.1 Morph TCP replay registry is process memory only. It limits a tagged
 prelude to 16384 identities and a 1024-counter window, with no TTL or disk
 record. A tag that does not match is rejected and does not reach ClientHello
 parsing, so altering a captured prelude no longer bypasses the registry. The

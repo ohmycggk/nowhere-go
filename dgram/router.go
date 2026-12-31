@@ -141,6 +141,17 @@ func (r *Router) Send(id uint32, payload []byte) error {
 	if overhead > 0 {
 		max -= overhead
 	}
+	// The overwhelmingly common case is one DATA frame. Encode it directly
+	// instead of allocating EncodePacket's [][]byte result only to index [0].
+	// Keep the exact same validation order and packet-id consumption.
+	if len(payload) <= wire.MaxUDPPacket && max >= 4 && len(payload) <= max-4 {
+		if err := wire.ValidateFlowID(id); err != nil {
+			return err
+		}
+		frame := make([]byte, 4+len(payload))
+		wire.EncodeDataInto(frame, id, payload)
+		return r.conn.SendDatagram(frame)
+	}
 	frames, err := wire.EncodePacket(id, n, payload, max)
 	if err != nil {
 		return err

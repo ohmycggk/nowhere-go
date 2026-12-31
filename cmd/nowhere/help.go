@@ -71,7 +71,7 @@ Portal keys of 32-64 lowercase hex, and free-form Vector keys.
 
 Environment:
   NOW_MORPH_TCP_PRELUDE          nw3 TCP Morph prelude: fade (default), full8, or low7.
-                                 A 3.6.1 Portal requires an authenticated prelude.
+                                 A 3.7.1 Portal requires an authenticated prelude.
                                  A tag mismatch is rejected. Peers do not negotiate
                                  the policy. nw2 stays full8 (default) or low7 and
                                  rejects fade.

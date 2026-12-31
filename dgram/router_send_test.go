@@ -54,6 +54,23 @@ func TestV361RouterSendPreservesEncodingSentinelsAndSendsNoFrames(t *testing.T) 
 	}
 }
 
+func TestRouterSendFastDataMatchesEncodeData(t *testing.T) {
+	for _, payload := range [][]byte{nil, []byte("addressed"), bytes.Repeat([]byte{0xa5}, 1196)} {
+		conn := &routerSendRecordingConn{supportTestConn: supportTestConn{max: 1200}}
+		router := NewRouter(conn, 0)
+		if err := router.Send(wire.MaxFlowID, payload); err != nil {
+			t.Fatal(err)
+		}
+		want, err := wire.EncodeData(wire.MaxFlowID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(conn.sent) != 1 || !bytes.Equal(conn.sent[0], want) {
+			t.Fatalf("Send(%d bytes) emitted %x, want one DATA frame %x", len(payload), conn.sent, want)
+		}
+	}
+}
+
 func TestV361RouterSendSubtractsOverheadAtOrBelowLimit(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -357,6 +357,9 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 		if len(c.pending) > 0 {
 			n := copy(p, c.pending)
 			c.pending = c.pending[n:]
+			if len(c.pending) == 0 {
+				c.pending = nil
+			}
 			return n, nil
 		}
 	}
@@ -451,6 +454,9 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 	if len(c.writePref) > 0 {
 		n, err := c.Conn.Write(c.writePref)
 		c.writePref = c.writePref[n:]
+		if len(c.writePref) == 0 {
+			c.writePref = nil
+		}
 		if err != nil || len(c.writePref) > 0 {
 			if err == nil {
 				err = io.ErrShortWrite
@@ -474,6 +480,9 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 		count = int(remaining)
 		exhaustedAfter = true
 	}
+	if c.grade == GradeCore {
+		return c.writeCore(p[:count], exhaustedAfter)
+	}
 	bp := bufpool.GetTCP()
 	defer bufpool.PutTCP(bp)
 	scratch := *bp
@@ -485,31 +494,6 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 		}
 		buf := scratch[:chunk]
 		plain := p[written : written+chunk]
-		if c.grade == GradeCore {
-			copy(buf, plain)
-			nextRecord := c.writeRecord
-			if err := nextRecord.apply(c.writeCipher, c.writeOff, buf, false); err != nil {
-				return written, err
-			}
-			n, err := c.Conn.Write(buf)
-			if n == chunk {
-				c.writeRecord = nextRecord
-				c.writeOff += uint64(n)
-				written += n
-				if err != nil {
-					return written, err
-				}
-				continue
-			}
-			if n > 0 {
-				c.writeRecord.advanceSlice(plain[:n])
-				c.writeOff += uint64(n)
-				written += n
-			} else if err == nil {
-				err = io.ErrShortWrite
-			}
-			return written, err
-		}
 		c.writeCipher.xorKeyStream(buf, plain)
 		n, err := c.Conn.Write(buf)
 		if n > 0 {
@@ -531,6 +515,142 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 		return written, c.writeCipher.exhaustedErr()
 	}
 	return written, nil
+}
+
+// writeCore seals a Core Morph TCP write. Complete records whose payloads are
+// skipped are sent as alternating encrypted headers and borrowed plaintext
+// payloads. RecordState advances only over bytes the connection accepted.
+func (c *tcpConn) writeCore(p []byte, exhaustedAfter bool) (int, error) {
+	var scratch []byte
+	var bp *[]byte
+	written := 0
+	defer func() {
+		if scratch != nil {
+			bufpool.PutTCP(bp)
+		}
+	}()
+	for written < len(p) {
+		remaining := p[written:]
+		if c.writeRecord.headerLen == 0 && c.writeRecord.payloadLeft == 0 && len(remaining) >= tlsRecordHeader {
+			if records, total := c.skippedRecordPrefix(remaining); total > 0 {
+				n, err := c.writeCoreRecords(records, total)
+				written += n
+				c.writeOff += uint64(n)
+				if err != nil || n != total {
+					return written, err
+				}
+				if exhaustedAfter && written == len(p) {
+					return written, c.writeCipher.exhaustedErr()
+				}
+				continue
+			}
+		}
+		if scratch == nil {
+			bp = bufpool.GetTCP()
+			scratch = *bp
+		}
+		chunk := len(p) - written
+		if chunk > len(scratch) {
+			chunk = len(scratch)
+		}
+		buf := scratch[:chunk]
+		plain := p[written : written+chunk]
+		copy(buf, plain)
+		nextRecord := c.writeRecord
+		if err := nextRecord.apply(c.writeCipher, c.writeOff, buf, false); err != nil {
+			return written, err
+		}
+		n, err := c.Conn.Write(buf)
+		if n == chunk {
+			c.writeRecord = nextRecord
+			c.writeOff += uint64(n)
+			written += n
+			if err != nil {
+				return written, err
+			}
+			continue
+		}
+		if n > 0 {
+			c.writeRecord.advanceSlice(plain[:n])
+			c.writeOff += uint64(n)
+			written += n
+		} else if err == nil {
+			err = io.ErrShortWrite
+		}
+		return written, err
+	}
+	if exhaustedAfter {
+		return written, c.writeCipher.exhaustedErr()
+	}
+	return written, nil
+}
+
+// skippedRecordPrefix collects at most four complete, skippable TLS records.
+func (c *tcpConn) skippedRecordPrefix(p []byte) ([4][]byte, int) {
+	var records [4][]byte
+	total := 0
+	for i := range records {
+		if len(p) < tlsRecordHeader {
+			break
+		}
+		payloadLen := int(binary.BigEndian.Uint16(p[3:5]))
+		recordLen := tlsRecordHeader + payloadLen
+		if recordLen > len(p) || uint64(recordLen) > c.writeCipher.remaining(c.writeOff)-uint64(total) {
+			break
+		}
+		var state recordState
+		state.advance(p[:tlsRecordHeader])
+		if !state.skipPayload {
+			break
+		}
+		records[i] = p[:recordLen]
+		p = p[recordLen:]
+		total += recordLen
+		if len(p) == 0 {
+			break
+		}
+	}
+	return records, total
+}
+
+func (c *tcpConn) writeCoreRecords(records [4][]byte, total int) (int, error) {
+	count := 0
+	for _, record := range records {
+		if record != nil {
+			count++
+		}
+	}
+	var headers [4][tlsRecordHeader]byte
+	var vector [8][]byte
+	buffers := net.Buffers(vector[:0])
+	offset := c.writeOff
+	for _, record := range records[:count] {
+		header := &headers[len(buffers)/2]
+		copy(header[:], record[:tlsRecordHeader])
+		if err := c.writeCipher.applyAt(offset, header[:]); err != nil {
+			return 0, err
+		}
+		buffers = append(buffers, header[:], record[tlsRecordHeader:])
+		offset += uint64(len(record))
+	}
+	n64, err := buffers.WriteTo(c.Conn)
+	if n64 < 0 || n64 > int64(total) {
+		return 0, io.ErrShortWrite
+	}
+	n := int(n64)
+	accepted := n
+	for _, record := range records[:count] {
+		if accepted < len(record) {
+			c.writeRecord.advanceSlice(record[:accepted])
+			break
+		}
+		c.writeRecord.advanceSlice(record)
+		accepted -= len(record)
+	}
+	if err == nil && n == 0 {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 // silentConn keeps a rejected Morph TCP socket from being drained. Reads fail
@@ -650,6 +770,7 @@ type packetConn struct {
 	server  bool
 	txMu    sync.Mutex
 	rxMu    sync.Mutex
+	closed  bool
 	readBuf []byte
 	nonces  udpNonceGen
 	// prelude is the one unsent UDP Prelude. Nil after a successful submit
@@ -792,7 +913,7 @@ func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return
 		}
 		c.rxMu.Lock()
-		if cap(c.readBuf) < cap(buf) {
+		if !c.closed && cap(c.readBuf) < cap(buf) {
 			c.readBuf = buf
 		}
 		c.rxMu.Unlock()
@@ -808,6 +929,17 @@ func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		return n, addr, nil
 	}
+}
+
+// Close drops the retained receive buffer so a closed connection releases the
+// largest allocation it held, and prevents the read path from caching a buffer
+// after the socket is gone.
+func (c *packetConn) Close() error {
+	c.rxMu.Lock()
+	c.closed = true
+	c.readBuf = nil
+	c.rxMu.Unlock()
+	return c.PacketConn.Close()
 }
 
 // unmaskDatagram decrypts one datagram into p. ok is false when a server drops

@@ -55,6 +55,33 @@ type Config struct {
 // pending TLS cap. The TLS supervisor treats it as a full pool, not a failure.
 var ErrBusy = errors.New("nw3: egress registration busy")
 
+var errQUICDrained = errors.New("nw3: QUIC connection drained")
+
+type quicDrainContextKey struct{}
+
+// quicDrainState closes admission and the drain notification atomically. The
+// accept loop adds a flow to its WaitGroup under the same mutex, so a flow is
+// either fully admitted before exhaustion or rejected after it.
+type quicDrainState struct {
+	mu       sync.Mutex
+	draining bool
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newQUICDrainState() *quicDrainState {
+	return &quicDrainState{done: make(chan struct{})}
+}
+
+func (d *quicDrainState) begin() {
+	d.mu.Lock()
+	if !d.draining {
+		d.draining = true
+		d.once.Do(func() { close(d.done) })
+	}
+	d.mu.Unlock()
+}
+
 // Run registers with Portal and serves flows until ctx ends.
 func Run(ctx context.Context, cfg Config) error {
 	if err := wire.ValidateServiceKey(cfg.SharedKey); err != nil {
@@ -115,6 +142,9 @@ type session struct {
 	rt    runtime.Settings
 	up    *flowio.Limiter
 	down  *flowio.Limiter
+	// draining stops new UDP route allocation after ID exhaustion without
+	// disturbing flows that are already established on this connection.
+	draining atomic.Bool
 }
 
 func newSession(cfg Config, creds *wire.Credentials, rt runtime.Settings) *session {
@@ -249,6 +279,13 @@ func (s *session) tlsOnce(ctx context.Context) int {
 		}
 		raw = got.conn
 	}
+	// A registered TLS standby can wait for FlowStart until TLSStandbyTTL,
+	// which is much longer than service shutdown. Cancellation must close the
+	// underlying socket so both standby reads and active relays unblock;
+	// otherwise runTLS cannot drain its WaitGroup on Egress.Close.
+	rawConn := raw
+	stopClose := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stopClose()
 	enableKeepalive(raw)
 	if s.keys != nil {
 		wrapped, wrapErr := morph.WrapTCPClient(raw, *s.keys)
@@ -294,7 +331,7 @@ func (s *session) tlsOnce(ctx context.Context) int {
 	kind, target, ok, err := wire.ReadFlowRequestWithMode(br, s.cfg.UDPMode)
 	_ = tlsConn.SetReadDeadline(time.Time{})
 	if err != nil || !ok {
-		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		if err != nil && ctx.Err() == nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 			_ = wire.WriteSetupResult(tlsConn, wire.SetupInvalidRequest)
 		}
 		_ = tlsConn.Close()
@@ -329,6 +366,7 @@ func runQUIC(ctx context.Context, cfg Config, creds *wire.Credentials, rt runtim
 }
 
 func (s *session) quicOnce(ctx context.Context) error {
+	s.draining.Store(false)
 	conn, err := s.cfg.DialQUIC(ctx)
 	if err != nil {
 		return err
@@ -359,6 +397,10 @@ func (s *session) quicOnce(ctx context.Context) error {
 		return err
 	}
 	res, err := wire.ReadRegistrationResult(st)
+	clearDeadline()
+	cancel()
+	_ = st.Close()
+	st = nil
 	if err != nil {
 		return err
 	}
@@ -371,24 +413,97 @@ func (s *session) quicOnce(ctx context.Context) error {
 	clearDeadline()
 	router := dgram.NewRouter(conn, s.rt.QUICUDPQueue)
 	router.SetOverhead(s.cfg.DatagramOverhead)
-	go router.Run(ctx)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	go router.Run(runCtx)
+	drain := newQUICDrainState()
+	flowCtx := context.WithValue(ctx, quicDrainContextKey{}, drain)
+	acceptCtx, cancelAccept := context.WithCancel(ctx)
+	defer cancelAccept()
+	type acceptResult struct {
+		stream qio.Stream
+		err    error
+	}
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		stream, err := conn.AcceptStream(acceptCtx)
+		accepted <- acceptResult{stream: stream, err: err}
+	}()
+	var flows sync.WaitGroup
+	waitFlows := func() {
+		done := make(chan struct{})
+		go func() {
+			flows.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(s.rt.ShutdownTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			// The drain window expired. Closing the connection releases
+			// registered streams and their relay monitors.
+			_ = conn.CloseWithError(0, "drain timeout")
+		}
+	}
 	for {
-		flow, err := conn.AcceptStream(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		select {
+		case <-drain.done:
+			cancelAccept()
+			waitFlows()
+			return errQUICDrained
+		case <-ctx.Done():
+			cancelAccept()
+			_ = conn.CloseWithError(0, "")
+			return ctx.Err()
+		case result := <-accepted:
+			if result.err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return result.err
 			}
-			return err
+			flow := result.stream
+			if flow.ID()&2 != 0 || flow.ID()&1 == 0 {
+				_ = flow.Close()
+				_ = conn.CloseWithError(0, "direction")
+				return errors.New("nw3: invalid business stream direction")
+			}
+			// Match the reference accept loop: ID exhaustion retires the
+			// connection before another business flow is started.
+			if _, err := wire.UDPFlowID(flow.ID(), true); err != nil {
+				_ = flow.Close()
+				s.beginDrain(flowCtx)
+				continue
+			}
+			drain.mu.Lock()
+			if drain.draining {
+				drain.mu.Unlock()
+				_ = flow.Close()
+				continue
+			}
+			flows.Add(1)
+			drain.mu.Unlock()
+			go func() {
+				defer flows.Done()
+				s.serveStream(flowCtx, router, flow, true, conn.Context())
+			}()
+			go func() {
+				stream, err := conn.AcceptStream(acceptCtx)
+				accepted <- acceptResult{stream: stream, err: err}
+			}()
 		}
-		if flow.ID()&2 != 0 || flow.ID()&1 == 0 {
-			_ = conn.CloseWithError(0, "direction")
-			return errors.New("nw3: invalid business stream direction")
-		}
-		go s.serveStream(ctx, router, flow, true)
 	}
 }
 
-func (s *session) serveStream(ctx context.Context, router *dgram.Router, st qio.Stream, server bool) {
+func (s *session) beginDrain(ctx context.Context) {
+	s.draining.Store(true)
+	if drain, ok := ctx.Value(quicDrainContextKey{}).(*quicDrainState); ok {
+		drain.begin()
+	}
+}
+
+func (s *session) serveStream(ctx context.Context, router *dgram.Router, st qio.Stream, server bool, connCtx ...context.Context) {
 	defer st.Close()
 	_ = st.SetReadDeadline(time.Now().Add(s.rt.FlowSetupTimeout))
 	br := bufio.NewReader(st)
@@ -402,7 +517,11 @@ func (s *session) serveStream(ctx context.Context, router *dgram.Router, st qio.
 		_ = wire.WriteSetupResult(st, wire.SetupInvalidRequest)
 		return
 	}
-	s.serveOne(ctx, &pipe{Reader: br, write: st, closer: st}, router, kind, target, st.ID(), server)
+	client := &pipe{Reader: br, write: st, closer: st}
+	if len(connCtx) != 0 {
+		client.connCtx = connCtx[0]
+	}
+	s.serveOne(ctx, client, router, kind, target, st.ID(), server)
 }
 
 func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Router, kind wire.FlowKind, target wire.Target, streamID uint64, server bool) {
@@ -413,12 +532,11 @@ func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Rout
 		_ = wire.WriteSetupResult(client, wire.SetupInternalError)
 		return
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, s.rt.UDPDialTimeout)
+	dialTimeout := s.rt.UDPDialTimeout
 	if kind == wire.FlowTCP {
-		cancel()
-		dialCtx, cancel = context.WithTimeout(ctx, s.rt.TCPDialTimeout)
+		dialTimeout = s.rt.TCPDialTimeout
 	}
-	defer cancel()
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	var peer net.Conn
 	var err error
 	if kind == wire.FlowTCP {
@@ -428,6 +546,7 @@ func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Rout
 	} else {
 		peer, err = s.cfg.Upstream.DialUDP(dialCtx, target)
 	}
+	cancel()
 	if err != nil {
 		_ = wire.WriteSetupResult(client, wire.SetupDialFailed)
 		return
@@ -438,6 +557,7 @@ func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Rout
 	if kind == wire.FlowUDP && router != nil {
 		id, err = wire.UDPFlowID(streamID, server)
 		if err != nil {
+			s.beginDrain(ctx)
 			_ = wire.WriteSetupResult(client, wire.SetupFlowLimit)
 			return
 		}
@@ -452,7 +572,7 @@ func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Rout
 		return
 	}
 	if kind == wire.FlowTCP {
-		flowio.RelaySize(client, peer, s.up, s.down, s.rt.TCPDataBuf)
+		relayTCP(client, peer, s.up, s.down, s.rt.TCPDataBuf)
 		return
 	}
 	if router == nil {
@@ -521,8 +641,9 @@ func enableKeepalive(conn net.Conn) {
 
 type pipe struct {
 	io.Reader
-	write  io.Writer
-	closer io.Closer
+	write   io.Writer
+	closer  io.Closer
+	connCtx context.Context
 }
 
 func (p *pipe) Read(b []byte) (int, error)  { return p.Reader.Read(b) }
@@ -538,6 +659,40 @@ func (p *pipe) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return p.Close()
+}
+
+// relayTCP releases both copies immediately if the underlying QUIC carrier
+// ends, including adapters whose blocked stream Read does not yet return.
+func relayTCP(client *pipe, peer io.ReadWriteCloser, up, down *flowio.Limiter, bufSize int) {
+	monitor := func(ctx context.Context) func() {
+		if ctx == nil || ctx.Done() == nil {
+			return func() {}
+		}
+		stop := context.AfterFunc(ctx, func() {
+			_ = client.Close()
+			_ = peer.Close()
+		})
+		return func() { stop() }
+	}
+	stopClient := monitor(client.connCtx)
+	defer stopClient()
+	var peerCtx context.Context
+	if p, ok := peer.(*pipe); ok {
+		peerCtx = p.connCtx
+	}
+	stopPeer := monitor(peerCtx)
+	defer stopPeer()
+	flowio.RelaySize(client, peer, up, down, bufSize)
+}
+
+func writeUoT(w io.Writer, payload []byte) error {
+	if err := wire.WriteUoT(w, payload); err != nil {
+		return err
+	}
+	if flusher, ok := w.(interface{ Flush() error }); ok {
+		return flusher.Flush()
+	}
+	return nil
 }
 
 // udpIdle is a shared bidirectional inactivity timer. Only successful packet
@@ -657,7 +812,7 @@ func relayUoT(client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Du
 				break
 			}
 			_ = down.WaitN(context.Background(), n)
-			if err := wire.WriteUoT(client, buf[:n]); err != nil {
+			if err := writeUoT(client, buf[:n]); err != nil {
 				break
 			}
 			watch.touch()

@@ -25,12 +25,15 @@ import (
 // Config opens a Vector. Set DialQUIC for a QUIC carrier; otherwise DialTCP and
 // TLS are required. Exactly one carrier is used.
 type Config struct {
-	SharedKey    string
-	Morph        bool
-	MorphCipher  morph.Cipher
-	MorphGrade   morph.Grade
-	PortalAddr   string
-	TLS          *tls.Config
+	SharedKey   string
+	Morph       bool
+	MorphCipher morph.Cipher
+	MorphGrade  morph.Grade
+	PortalAddr  string
+	TLS         *tls.Config
+	// Ember enables the demand-driven TLS standby inventory. It is ignored
+	// for QUIC; probes set it false to measure one cold setup.
+	Ember        bool
 	DialTCP      func(ctx context.Context, addr string) (net.Conn, error)
 	DialQUIC     func(ctx context.Context) (qio.Conn, error)
 	UploadMbps   int
@@ -43,21 +46,38 @@ type Config struct {
 	DatagramOverhead int
 }
 
+var errClientClosed = errors.New("nw3: client closed")
+
+// SetupReadError marks a failure while reading the one-byte SetupResult. Its
+// text is unchanged so existing callers keep their diagnostics, while toolbox
+// probes can distinguish this protocol stage from dial and TLS handshake I/O.
+type SetupReadError struct{ Err error }
+
+func (e *SetupReadError) Error() string { return e.Err.Error() }
+func (e *SetupReadError) Unwrap() error { return e.Err }
+
 // Client opens TCP and UDP flows.
 type Client struct {
-	creds    *wire.Credentials
-	keys     *morph.Keys
-	cfg      Config
-	rt       runtime.Settings
-	up       *flowio.Limiter
-	down     *flowio.Limiter
+	creds *wire.Credentials
+	keys  *morph.Keys
+	cfg   Config
+	rt    runtime.Settings
+	up    *flowio.Limiter
+	down  *flowio.Limiter
+	ember *ember
+
+	lifeCtx    context.Context
+	cancelLife context.CancelFunc
+	closeOnce  sync.Once
+	closeErr   error
+
 	mu       sync.Mutex
-	auth     sync.Cond
 	quic     qio.Conn
+	quicSess *quicSession
 	router   *dgram.Router
 	used0    bool
-	opening  bool
-	draining bool
+	opening  chan struct{}
+	openingS *quicSession
 	cancel   context.CancelFunc
 }
 
@@ -95,7 +115,12 @@ func New(cfg Config) (*Client, error) {
 			return nil, err
 		}
 	}
-	c := &Client{creds: creds, cfg: cfg, rt: rt, up: flowio.NewMbps(cfg.UploadMbps), down: flowio.NewMbps(cfg.DownloadMbps)}
+	lifeCtx, cancelLife := context.WithCancel(context.Background())
+	c := &Client{
+		creds: creds, cfg: cfg, rt: rt,
+		up: flowio.NewMbps(cfg.UploadMbps), down: flowio.NewMbps(cfg.DownloadMbps),
+		lifeCtx: lifeCtx, cancelLife: cancelLife,
+	}
 	if cfg.Morph {
 		keys, err := morph.DeriveWithOptions([]byte(cfg.SharedKey), cfg.MorphCipher, cfg.MorphGrade)
 		if err != nil {
@@ -110,6 +135,9 @@ func New(cfg Config) (*Client, error) {
 		tlsCfg.NextProtos = []string{wire.ALPN}
 		tlsCfg.ClientSessionCache = nil
 		c.cfg.TLS = tlsCfg
+	}
+	if cfg.Ember && cfg.DialTCP != nil {
+		c.ember = newEmber(rt, c.prepareTLS)
 	}
 	return c, nil
 }
@@ -136,25 +164,64 @@ func (c *Client) OpenUDPTarget(ctx context.Context, target wire.Target) (net.Con
 	return c.open(ctx, wire.FlowUDP, wire.UDPTarget, target)
 }
 
-// Close releases the QUIC connection, if any.
+// Close cancels setup and standby work, then releases the QUIC connection,
+// if any. It is safe to call more than once.
 func (c *Client) Close() error {
-	c.mu.Lock()
-	conn := c.quic
-	cancel := c.cancel
-	c.quic = nil
-	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if conn != nil {
-		return conn.CloseWithError(0, "")
-	}
-	return nil
+	c.closeOnce.Do(func() {
+		c.cancelLife()
+		c.mu.Lock()
+		conn := c.quic
+		sess := c.quicSess
+		openingS := c.openingS
+		opening := c.opening
+		cancel := c.cancel
+		c.quic = nil
+		c.quicSess = nil
+		c.router = nil
+		c.used0 = false
+		c.openingS = nil
+		if sess != nil {
+			sess.closed = true
+		}
+		if openingS != nil {
+			openingS.closed = true
+		}
+		if c.opening != nil {
+			c.opening = nil
+			close(opening)
+		}
+		c.mu.Unlock()
+		if c.ember != nil {
+			c.ember.close(time.Now().Add(c.rt.ShutdownTimeout))
+		}
+		if cancel != nil {
+			cancel()
+		}
+		if sess != nil {
+			c.closeStreams(sess)
+		}
+		if openingS != nil {
+			c.closeStreams(openingS)
+			if openingS.cancel != nil {
+				openingS.cancel()
+			}
+			_ = openingS.conn.CloseWithError(0, "closed")
+		}
+		if conn != nil {
+			c.closeErr = conn.CloseWithError(0, "")
+		}
+	})
+	return c.closeErr
 }
 
 func (c *Client) open(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode, target wire.Target) (net.Conn, error) {
+	if c.lifeCtx.Err() != nil {
+		return nil, errClientClosed
+	}
 	setupCtx, cancel := context.WithTimeout(ctx, c.rt.FlowSetupTimeout)
+	stop := context.AfterFunc(c.lifeCtx, cancel)
 	defer cancel()
+	defer stop()
 	if c.cfg.DialQUIC != nil {
 		return c.openQUIC(setupCtx, kind, mode, target)
 	}
@@ -162,6 +229,18 @@ func (c *Client) open(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode
 }
 
 func (c *Client) openTLS(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode, target wire.Target) (net.Conn, error) {
+	if c.ember != nil {
+		if conn, publication, _, ok := c.ember.claim(); ok {
+			return c.openTLSClaimed(ctx, conn, publication, kind, mode, target)
+		}
+	}
+	return c.openTLSCold(ctx, kind, mode, target, true)
+}
+
+// prepareTLS completes the cold connection through AuthFrame. It deliberately
+// stops before FlowRequest: Ember may keep this authenticated connection in its
+// FIFO, and there is no authentication acknowledgement on the wire.
+func (c *Client) prepareTLS(ctx context.Context) (net.Conn, error) {
 	raw, err := c.cfg.DialTCP(ctx, c.cfg.PortalAddr)
 	if err != nil {
 		return nil, err
@@ -176,129 +255,160 @@ func (c *Client) openTLS(ctx context.Context, kind wire.FlowKind, mode wire.UDPM
 	}
 	tlsConn := tls.Client(raw, c.cfg.TLS)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = tlsConn.Close()
+		hardCloseConn(tlsConn)
 		return nil, err
 	}
 	state := tlsConn.ConnectionState()
 	exp, err := exportTLS(state)
 	if err != nil || state.NegotiatedProtocol != wire.ALPN || state.Version != tls.VersionTLS13 {
-		_ = tlsConn.Close()
+		hardCloseConn(tlsConn)
 		if err == nil {
 			err = errors.New("nw3: TLS handshake rejected")
 		}
 		return nil, err
 	}
 	clearDeadline := armContextDeadline(ctx, tlsConn)
-	defer clearDeadline()
 	if err := wire.WriteAuthFrame(tlsConn, c.creds, wire.RoleVector, wire.AuthTLS, exp); err != nil {
-		_ = tlsConn.Close()
+		hardCloseConn(tlsConn)
+		clearDeadline()
 		return nil, err
 	}
-	if err := wire.WriteFlowRequestWithMode(tlsConn, kind, mode, target); err != nil {
-		_ = tlsConn.Close()
-		return nil, err
+	clearDeadline()
+	if c.lifeCtx.Err() != nil {
+		hardCloseConn(tlsConn)
+		return nil, errClientClosed
 	}
-	result, err := wire.ReadSetupResult(tlsConn)
+	return tlsConn, nil
+}
+
+func (c *Client) openTLSCold(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode, target wire.Target, count bool) (net.Conn, error) {
+	conn, err := c.prepareTLS(ctx)
 	if err != nil {
-		_ = tlsConn.Close()
 		return nil, err
+	}
+	clearDeadline := armContextDeadline(ctx, conn)
+	if err := wire.WriteFlowRequestWithMode(conn, kind, mode, target); err != nil {
+		clearDeadline()
+		hardCloseConn(conn)
+		return nil, err
+	}
+	if count {
+		c.countDemand()
+	}
+	result, err := wire.ReadSetupResult(conn)
+	clearDeadline()
+	if err != nil {
+		hardCloseConn(conn)
+		if c.lifeCtx.Err() != nil {
+			return nil, errClientClosed
+		}
+		return nil, &SetupReadError{Err: err}
+	}
+	return c.finishTLS(conn, kind, mode, result)
+}
+
+func (c *Client) openTLSClaimed(ctx context.Context, conn net.Conn, publication uint64, kind wire.FlowKind, mode wire.UDPMode, target wire.Target) (net.Conn, error) {
+	if c.lifeCtx.Err() != nil {
+		c.ember.invalidate(publication)
+		hardCloseConn(conn)
+		return nil, errClientClosed
+	}
+	clearDeadline := armContextDeadline(ctx, conn)
+	if err := wire.WriteFlowRequestWithMode(conn, kind, mode, target); err != nil {
+		clearDeadline()
+		c.ember.invalidate(publication)
+		hardCloseConn(conn)
+		return nil, err
+	}
+	c.countDemand()
+	result, err := wire.ReadSetupResult(conn)
+	clearDeadline()
+	if err != nil {
+		// Transport, I/O and timeout failures invalidate the claim-time
+		// watermark. A pure protocol parse error must not retire healthy peers.
+		if !errors.Is(err, wire.ErrInvalidSetupResult) {
+			c.ember.invalidate(publication)
+		}
+		hardCloseConn(conn)
+		if c.lifeCtx.Err() != nil {
+			return nil, errClientClosed
+		}
+		return nil, &SetupReadError{Err: err}
+	}
+	if result == wire.SetupInvalidRequest {
+		// A stale claimed connection gets one cold retry inside the original
+		// setup deadline. It does not contribute a second demand credit.
+		hardCloseConn(conn)
+		return c.openTLSCold(ctx, kind, mode, target, false)
+	}
+	return c.finishTLS(conn, kind, mode, result)
+}
+
+// countDemand is called only after a real TLS FlowRequest has been written and
+// flushed. Ember owns the monotonic gap and credit update under its state lock.
+func (c *Client) countDemand() {
+	if c.ember == nil {
+		return
+	}
+	c.ember.recordDemand(time.Now())
+}
+
+func (c *Client) finishTLS(conn net.Conn, kind wire.FlowKind, mode wire.UDPMode, result wire.SetupResult) (net.Conn, error) {
+	if c.lifeCtx.Err() != nil {
+		hardCloseConn(conn)
+		return nil, errClientClosed
 	}
 	if result != wire.SetupReady {
-		_ = tlsConn.Close()
+		hardCloseConn(conn)
 		return nil, wire.SetupError{Result: result}
 	}
 	if kind == wire.FlowUDP {
-		return newLimitedPacketConn(&uotConn{Conn: tlsConn, socket: mode == wire.UDPSocket}, c.up, c.down), nil
+		return newLimitedPacketConn(&uotConn{Conn: conn, socket: mode == wire.UDPSocket}, c.up, c.down), nil
 	}
-	return newLimitedStreamConn(tlsConn, c.up, c.down), nil
+	return newLimitedStreamConn(conn, c.up, c.down), nil
 }
 
 func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, mode wire.UDPMode, target wire.Target) (net.Conn, error) {
-	conn, router, err := c.session(ctx)
+	sess, st, first, err := c.acquireQUIC(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
-	// A UDP flow needs DATAGRAM support; fail before opening a stream rather
-	// than falling back to another carrier. Core forbids that fallback.
-	if kind == wire.FlowUDP && conn.MaxDatagramSize() <= 0 {
-		return nil, errors.New("nw3: portal does not support UDP DATAGRAMs")
-	}
-	// The first OpenStream is the authentication stream and must be stream 0.
-	// Later flows wait until that open has an id, so AuthFrame cannot land on
-	// another stream. A failed open does not consume the flag. The wait also
-	// ends when the caller's context does, so a cancelled opener cannot pin
-	// every later flow.
-	c.mu.Lock()
-	if c.auth.L == nil {
-		c.auth.L = &c.mu
-	}
-	stop := context.AfterFunc(ctx, func() {
-		c.mu.Lock()
-		c.auth.Broadcast()
-		c.mu.Unlock()
-	})
-	defer stop()
-	for c.opening && ctx.Err() == nil {
-		c.auth.Wait()
-	}
-	if ctx.Err() != nil {
-		c.mu.Unlock()
-		return nil, ctx.Err()
-	}
-	first := !c.used0
-	if first {
-		c.opening = true
-	}
-	c.mu.Unlock()
-	st, err := conn.OpenStream(ctx)
-	if first {
-		c.mu.Lock()
-		c.opening = false
-		if err == nil && st.ID() == 0 {
-			c.used0 = true
-		}
-		c.auth.Broadcast()
-		c.mu.Unlock()
-	}
-	if err != nil {
-		return nil, err
-	}
-	if first && st.ID() != 0 {
+	conn, router := sess.conn, sess.router
+	defer c.setupDone(sess)
+	if !sess.addStream(st) {
 		_ = st.Close()
-		c.failSession()
-		return nil, errors.New("nw3: authentication stream was not stream 0")
+		return nil, errors.New("nw3: QUIC session closed")
 	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = st.Close()
+			sess.removeStream(st.ID())
+		}
+	}()
 	clearDeadline := armContextDeadline(ctx, st)
 	defer clearDeadline()
 	if first {
 		exp, err := connExporter(conn)
 		if err != nil {
-			_ = st.Close()
 			return nil, err
 		}
 		if err := wire.WriteAuthFrame(st, c.creds, wire.RoleVector, wire.AuthQUIC, exp); err != nil {
-			_ = st.Close()
 			return nil, err
 		}
-	}
-	if err := wire.WriteFlowRequestWithMode(st, kind, mode, target); err != nil {
-		_ = st.Close()
-		return nil, err
 	}
 	var flow *dgram.Flow
 	var id uint32
-	ready := false
 	if kind == wire.FlowUDP {
+		// Derive and install the route before writing the request or publishing
+		// the session, so a fast peer response cannot race route registration.
 		id, err = wire.UDPFlowID(st.ID(), false)
 		if err != nil {
-			_ = st.Close()
 			// Derived ids are exhausted. Stop this session after a bounded drain
 			// and let the next open dial a new one. There is no exhaustion frame.
-			go c.drainAndDrop(runtime.DefaultShutdownTimeout)
+			go c.drainAndDrop(sess, c.rt.ShutdownTimeout)
 			return nil, err
 		}
-		// Install the route before READY so an immediate peer datagram cannot
-		// race the control stream and be discarded.
 		flow = router.Register(id)
 		defer func() {
 			if !ready {
@@ -306,25 +416,39 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, mode wire.UDP
 			}
 		}()
 	}
+	if err := wire.WriteFlowRequestWithMode(st, kind, mode, target); err != nil {
+		return nil, err
+	}
+	if first && !c.publishQUIC(sess) {
+		return nil, errors.New("nw3: QUIC session closed during setup")
+	}
 	br := bufio.NewReader(st)
 	result, err := wire.ReadSetupResult(br)
 	if err != nil {
-		_ = st.Close()
-		c.failSession()
-		return nil, err
+		if c.lifeCtx.Err() != nil {
+			return nil, errClientClosed
+		}
+		return nil, &SetupReadError{Err: err}
 	}
+	// Any parsed setup result authenticates the Portal. Rejections confirm the
+	// connection just like READY and release only this stream and UDP route.
+	c.confirmQUIC(sess)
 	if result != wire.SetupReady {
-		_ = st.Close()
 		return nil, wire.SetupError{Result: result}
 	}
 	ready = true
 	clearDeadline()
-	rw := &streamConn{Reader: br, Stream: st, local: addr("quic-local"), remote: conn.RemoteAddr()}
+	if c.lifeCtx.Err() != nil {
+		ready = false
+		_ = st.Close()
+		return nil, errClientClosed
+	}
+	rw := &streamConn{Reader: br, Stream: st, local: addr("quic-local"), remote: conn.RemoteAddr(), onClose: func() { sess.removeStream(st.ID()) }}
 	if kind == wire.FlowTCP {
 		return newLimitedStreamConn(rw, c.up, c.down), nil
 	}
 	done := make(chan struct{})
-	pc := &udpConn{PacketConn: &dgram.PacketConn{Router: router, Flow: flow, Done: done}, st: st, socket: mode == wire.UDPSocket}
+	pc := &udpConn{PacketConn: &dgram.PacketConn{Router: router, Flow: flow, Done: done}, st: st, socket: mode == wire.UDPSocket, onClose: func() { sess.removeStream(st.ID()) }}
 	go func() {
 		var b [1]byte
 		_, _ = br.Read(b[:])
@@ -333,75 +457,319 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, mode wire.UDP
 	return newLimitedPacketConn(pc, c.up, c.down), nil
 }
 
-// drainAndDrop stops admitting on this session, waits out a bounded drain,
-// then closes it. A later open dials again and starts new flows only.
-func (c *Client) drainAndDrop(bound time.Duration) {
+// quicSession owns one authenticated-or-authenticating carrier. pending counts
+// setup operations which have acquired the session but have not returned.
+// Until the first legal SetupResult, the last pending operation to leave owns
+// closing the session and removing it from the cache.
+type quicSession struct {
+	conn        qio.Conn
+	router      *dgram.Router
+	cancel      context.CancelFunc
+	confirmOnce sync.Once
+	confirmed   bool // guarded by Client.mu
+	pending     int  // guarded by Client.mu
+	closed      bool // guarded by Client.mu
+
+	streamMu      sync.Mutex
+	streams       map[uint64]qio.Stream
+	streamsClosed bool
+}
+
+func (s *quicSession) addStream(st qio.Stream) bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.streamsClosed {
+		return false
+	}
+	if s.streams == nil {
+		s.streams = make(map[uint64]qio.Stream)
+	}
+	s.streams[st.ID()] = st
+	return true
+}
+
+func (s *quicSession) removeStream(id uint64) {
+	s.streamMu.Lock()
+	delete(s.streams, id)
+	s.streamMu.Unlock()
+}
+
+func (c *Client) closeStreams(sess *quicSession) {
+	sess.streamMu.Lock()
+	streams := sess.streams
+	sess.streams = make(map[uint64]qio.Stream)
+	sess.streamsClosed = true
+	sess.streamMu.Unlock()
+	for _, st := range streams {
+		_ = st.Close()
+	}
+}
+
+// drainAndDrop evicts this session immediately so later opens can dial a fresh
+// connection, while existing streams retain the old session for a bounded drain.
+func (c *Client) drainAndDrop(sess *quicSession, bound time.Duration) {
 	c.mu.Lock()
-	c.draining = true
+	if c.quicSess == sess {
+		c.quic = nil
+		c.quicSess = nil
+		c.router = nil
+		c.cancel = nil
+		c.used0 = false
+	}
 	c.mu.Unlock()
 	timer := time.NewTimer(bound)
 	defer timer.Stop()
-	<-timer.C
-	c.failSession()
+	select {
+	case <-timer.C:
+	case <-c.lifeCtx.Done():
+	case <-sess.conn.Context().Done():
+	}
+	c.closeQUICSession(sess)
 }
 
-// failSession drops a broken QUIC session so the next open dials again.
-func (c *Client) failSession() {
+// acquireQUIC returns a published session, or reserves and opens the cold
+// session's stream 0. Cold waiters are released only after Auth+FlowRequest
+// has been written by publishQUIC; they never wait for its SetupResult.
+func (c *Client) acquireQUIC(ctx context.Context, kind wire.FlowKind) (*quicSession, qio.Stream, bool, error) {
+	for {
+		c.mu.Lock()
+		if c.quic != nil {
+			if kind == wire.FlowUDP && c.quic.MaxDatagramSize() <= 0 {
+				c.mu.Unlock()
+				return nil, nil, false, errors.New("nw3: portal does not support UDP DATAGRAMs")
+			}
+			select {
+			case <-c.quic.Context().Done():
+				sess := c.quicSess
+				c.mu.Unlock()
+				if sess != nil {
+					c.closeQUICSession(sess)
+				}
+				continue
+			default:
+			}
+			if c.quicSess == nil {
+				// Preserve support for package-local users which inject an
+				// already authenticated connection and router directly.
+				runCtx, cancel := context.WithCancel(context.Background())
+				sess := &quicSession{conn: c.quic, router: c.router, cancel: cancel, confirmed: c.used0, streams: make(map[uint64]qio.Stream)}
+				if c.used0 {
+					sess.confirmOnce.Do(func() {})
+				}
+				c.quicSess = sess
+				c.cancel = cancel
+				c.watchQUIC(sess, runCtx)
+			}
+			sess := c.quicSess
+			if sess.closed {
+				c.mu.Unlock()
+				continue
+			}
+			sess.pending++
+			c.mu.Unlock()
+			st, err := sess.conn.OpenStream(ctx)
+			if err != nil {
+				c.setupDone(sess)
+				return nil, nil, false, err
+			}
+			return sess, st, false, nil
+		}
+		if c.opening != nil {
+			opening := c.opening
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, nil, false, ctx.Err()
+			case <-opening:
+				continue
+			}
+		}
+		opening := make(chan struct{})
+		c.opening = opening
+		c.mu.Unlock()
+
+		conn, err := c.cfg.DialQUIC(ctx)
+		if err != nil {
+			c.finishOpening(nil, opening)
+			return nil, nil, false, err
+		}
+		if conn.ALPN() != wire.ALPN || conn.TLSVersion() != tls.VersionTLS13 {
+			_ = conn.CloseWithError(0, "alpn")
+			c.finishOpening(nil, opening)
+			return nil, nil, false, errors.New("nw3: QUIC handshake rejected")
+		}
+		if kind == wire.FlowUDP && conn.MaxDatagramSize() <= 0 {
+			_ = conn.CloseWithError(0, "datagrams")
+			c.finishOpening(nil, opening)
+			return nil, nil, false, errors.New("nw3: portal does not support UDP DATAGRAMs")
+		}
+		runCtx, cancel := context.WithCancel(context.Background())
+		router := dgram.NewRouter(conn, c.rt.QUICUDPQueue)
+		router.SetOverhead(c.cfg.DatagramOverhead)
+		go router.Run(runCtx)
+		sess := &quicSession{conn: conn, router: router, cancel: cancel, pending: 1, streams: make(map[uint64]qio.Stream)}
+		c.mu.Lock()
+		if c.opening != opening {
+			c.mu.Unlock()
+			cancel()
+			_ = conn.CloseWithError(0, "closed")
+			return nil, nil, false, context.Canceled
+		}
+		c.openingS = sess
+		c.mu.Unlock()
+		st, err := conn.OpenStream(ctx)
+		if err != nil {
+			c.finishOpening(sess, opening)
+			cancel()
+			_ = conn.CloseWithError(0, "stream")
+			return nil, nil, false, err
+		}
+		if st.ID() != 0 {
+			_ = st.Close()
+			c.finishOpening(sess, opening)
+			cancel()
+			_ = conn.CloseWithError(0, "stream0")
+			return nil, nil, false, errors.New("nw3: authentication stream was not stream 0")
+		}
+		c.watchQUIC(sess, runCtx)
+		return sess, st, true, nil
+	}
+}
+
+func (c *Client) finishOpening(sess *quicSession, opening chan struct{}) {
 	c.mu.Lock()
-	conn := c.quic
-	cancel := c.cancel
-	c.quic = nil
-	c.router = nil
-	c.cancel = nil
-	c.used0 = false
-	c.draining = false
+	if c.openingS == sess && sess != nil {
+		c.openingS = nil
+	}
+	if c.opening == opening {
+		c.opening = nil
+		close(opening)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) publishQUIC(sess *quicSession) bool {
+	c.mu.Lock()
+	if sess.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.quic = sess.conn
+	c.quicSess = sess
+	c.router = sess.router
+	c.cancel = sess.cancel
+	c.used0 = true
+	opening := c.opening
+	c.opening = nil
+	c.openingS = nil
+	if opening != nil {
+		close(opening)
+	}
+	c.mu.Unlock()
+	return true
+}
+
+func (c *Client) confirmQUIC(sess *quicSession) {
+	sess.confirmOnce.Do(func() {
+		c.mu.Lock()
+		if sess.closed {
+			c.mu.Unlock()
+			return
+		}
+		sess.confirmed = true
+		c.mu.Unlock()
+		if preAuth, ok := sess.conn.(qio.PreAuth); ok {
+			preAuth.ReleasePreAuth()
+		}
+		go c.monitorQUIC(sess)
+	})
+}
+
+// monitorQUIC rejects server-initiated bidirectional streams after the Portal
+// has been authenticated, matching the Vector's client-only stream role.
+func (c *Client) monitorQUIC(sess *quicSession) {
+	st, err := sess.conn.AcceptStream(sess.conn.Context())
+	if err == nil {
+		_ = st.Close()
+		_ = sess.conn.CloseWithError(1, "role direction violation")
+	}
+	c.closeQUICSession(sess)
+}
+
+func (c *Client) watchQUIC(sess *quicSession, runCtx context.Context) {
+	go func() {
+		select {
+		case <-runCtx.Done():
+		case <-sess.conn.Context().Done():
+			c.closeQUICSession(sess)
+		}
+	}()
+}
+
+// setupDone releases one setup reference. An unconfirmed session is closed and
+// evicted by its last exiting setup; confirmed sessions survive stream errors.
+func (c *Client) setupDone(sess *quicSession) {
+	c.mu.Lock()
+	if sess.pending > 0 {
+		sess.pending--
+	}
+	closeSession := !sess.confirmed && !sess.closed && sess.pending == 0
+	if closeSession {
+		sess.closed = true
+		if c.quicSess == sess {
+			c.quic = nil
+			c.quicSess = nil
+			c.router = nil
+			c.cancel = nil
+			c.used0 = false
+		}
+		if c.openingS == sess {
+			c.openingS = nil
+			if c.opening != nil {
+				close(c.opening)
+				c.opening = nil
+			}
+		}
+	}
+	c.mu.Unlock()
+	if closeSession {
+		if sess.cancel != nil {
+			sess.cancel()
+		}
+		c.closeStreams(sess)
+		_ = sess.conn.CloseWithError(0, "setup")
+	}
+}
+
+func (c *Client) closeQUICSession(sess *quicSession) {
+	c.mu.Lock()
+	if sess.closed {
+		c.mu.Unlock()
+		return
+	}
+	sess.closed = true
+	cached := c.quicSess == sess
+	if cached {
+		c.quic = nil
+		c.quicSess = nil
+		c.router = nil
+		c.cancel = nil
+		c.used0 = false
+	}
+	if c.openingS == sess {
+		c.openingS = nil
+		if c.opening != nil {
+			close(c.opening)
+			c.opening = nil
+		}
+	}
+	cancel := sess.cancel
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if conn != nil {
-		_ = conn.CloseWithError(0, "session")
-	}
-}
-
-func (c *Client) session(ctx context.Context) (qio.Conn, *dgram.Router, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.quic != nil && c.draining {
-		return nil, nil, errors.New("nw3: session draining")
-	}
-	if c.quic != nil {
-		select {
-		case <-c.quic.Context().Done():
-			if c.cancel != nil {
-				c.cancel()
-			}
-			_ = c.quic.CloseWithError(0, "idle")
-			c.quic = nil
-			c.router = nil
-			c.cancel = nil
-			c.used0 = false
-			c.draining = false
-		default:
-			return c.quic, c.router, nil
-		}
-	}
-	conn, err := c.cfg.DialQUIC(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	if conn.ALPN() != wire.ALPN || conn.TLSVersion() != tls.VersionTLS13 {
-		_ = conn.CloseWithError(0, "alpn")
-		return nil, nil, errors.New("nw3: QUIC handshake rejected")
-	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	router := dgram.NewRouter(conn, c.rt.QUICUDPQueue)
-	router.SetOverhead(c.cfg.DatagramOverhead)
-	go router.Run(runCtx)
-	c.quic = conn
-	c.router = router
-	c.cancel = cancel
-	return conn, router, nil
+	c.closeStreams(sess)
+	_ = sess.conn.CloseWithError(0, "session")
 }
 
 // armContextDeadline bounds setup I/O by ctx and makes cancellation interrupt
@@ -460,11 +828,19 @@ type streamConn struct {
 	io.Reader
 	qio.Stream
 	local, remote net.Addr
+	onClose       func()
 }
 
 func (c *streamConn) Read(p []byte) (int, error) { return c.Reader.Read(p) }
 func (c *streamConn) LocalAddr() net.Addr        { return c.local }
 func (c *streamConn) RemoteAddr() net.Addr       { return c.remote }
+func (c *streamConn) Close() error {
+	err := c.Stream.Close()
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return err
+}
 
 type limitedConn struct {
 	net.Conn
@@ -506,12 +882,19 @@ type packetValidator interface {
 	validPacket([]byte) bool
 }
 
+type validatedPacketWriter interface {
+	writeValidatedPacket([]byte) (bool, error)
+}
+
 func (c *limitedConn) WritePacket(p []byte) (bool, error) {
 	if validator, ok := c.Conn.(packetValidator); ok && !validator.validPacket(p) {
 		return false, nil
 	}
 	if err := c.up.WaitN(c.rateContext(), len(p)); err != nil {
 		return false, err
+	}
+	if writer, ok := c.Conn.(validatedPacketWriter); ok {
+		return writer.writeValidatedPacket(p)
 	}
 	return flowio.WritePacket(c.Conn, p)
 }
@@ -563,7 +946,7 @@ func (c *uotConn) Read(p []byte) (int, error) {
 			if len(pkt) > wire.MaxUDPPacket {
 				continue
 			}
-			if _, _, err := wire.DecodeTarget(pkt); err != nil {
+			if !wire.ValidTargetPrefix(pkt) {
 				continue
 			}
 			if len(p) < len(pkt) {
@@ -581,14 +964,17 @@ func (c *uotConn) validPacket(p []byte) bool {
 	if len(p) > wire.MaxUDPPacket {
 		return false
 	}
-	_, _, err := wire.DecodeTarget(p)
-	return err == nil
+	return wire.ValidTargetPrefix(p)
 }
 
 func (c *uotConn) WritePacket(p []byte) (bool, error) {
 	if !c.validPacket(p) {
 		return false, nil
 	}
+	return c.writeValidatedPacket(p)
+}
+
+func (c *uotConn) writeValidatedPacket(p []byte) (bool, error) {
 	return writeUoTFrame(c.Conn, p)
 }
 
@@ -612,13 +998,20 @@ func writeUoTFrame(w io.Writer, p []byte) (bool, error) {
 	frame := bp[:2+len(p)]
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(p)))
 	copy(frame[2:], p)
-	return flowio.WritePacket(w, frame)
+	sent, err := flowio.WritePacket(w, frame)
+	if err == nil && sent {
+		if flusher, ok := w.(interface{ Flush() error }); ok {
+			err = flusher.Flush()
+		}
+	}
+	return sent, err
 }
 
 type udpConn struct {
 	*dgram.PacketConn
-	st     qio.Stream
-	socket bool
+	st      qio.Stream
+	socket  bool
+	onClose func()
 }
 
 func (c *udpConn) Read(p []byte) (int, error) {
@@ -635,7 +1028,7 @@ func (c *udpConn) Read(p []byte) (int, error) {
 			if len(pkt) > wire.MaxUDPPacket {
 				continue
 			}
-			if _, _, err := wire.DecodeTarget(pkt); err != nil {
+			if !wire.ValidTargetPrefix(pkt) {
 				continue
 			}
 			if len(p) < len(pkt) {
@@ -653,14 +1046,20 @@ func (c *udpConn) validPacket(p []byte) bool {
 	if len(p) > wire.MaxUDPPacket {
 		return false
 	}
-	_, _, err := wire.DecodeTarget(p)
-	return err == nil
+	return wire.ValidTargetPrefix(p)
 }
 
 func (c *udpConn) WritePacket(p []byte) (bool, error) {
 	if !c.validPacket(p) {
 		return false, nil
 	}
+	return c.writeValidatedPacket(p)
+}
+
+func (c *udpConn) writeValidatedPacket(p []byte) (bool, error) {
+	// The public limitedConn already validated the SOCKS prefix. Go straight
+	// to the router so the common DATA path decodes once and allocates only its
+	// single wire frame, with no intermediate UoT or [][]byte container.
 	sent, err := flowio.WritePacket(c.PacketConn, p)
 	if c.socket && (errors.Is(err, wire.ErrDatagramTooLarge) || errors.Is(err, wire.ErrFragmentLimit)) {
 		return false, nil
@@ -684,6 +1083,9 @@ func (c *udpConn) Close() error {
 	// FIN the control stream before cancelling its read. CLOSE is only a hint.
 	_ = c.st.CloseWrite()
 	_ = c.st.Close()
+	if c.onClose != nil {
+		c.onClose()
+	}
 	return nil
 }
 func (c *udpConn) LocalAddr() net.Addr                { return addr("udp") }

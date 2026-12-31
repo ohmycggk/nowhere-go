@@ -12,9 +12,9 @@ import (
 	"syscall"
 )
 
-// Version is overridden at link time: -ldflags "-X main.Version=3.6.1".
+// Version is overridden at link time: -ldflags "-X main.Version=3.7.1".
 // A leading v from git describe is accepted and not doubled.
-var Version = "3.6.1"
+var Version = "3.7.1"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

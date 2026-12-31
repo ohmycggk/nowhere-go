@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "repository": "https://github.com/NodePassProject/Nowhere",
-  "version": "3.6.1",
-  "commit": "00000a0f5706767a4a8dc2f662934ec4af282df6",
-  "protocol_sha256": "442a60f1700a0123a4e4fb97ea20e8270c97f5e0db0ec4ec31333fe4f52653fe",
+  "version": "3.7.1",
+  "commit": "00000dfec4f1c6529f9aa26b32895cc1a274d551",
+  "protocol_sha256": "ce597af200632c68c443d05522f872b801ce217b51a949fa192db44e1ceb0500",
   "vector_tree_hash_algorithm": "sha256-tree-v1",
-  "vector_tree_sha256": "a84083263dca8443f2c557d83b01b7d4c6ffc165307dda706f49ad518f3f07c2"
+  "vector_tree_sha256": "e06e8ad90bb8a42b88e90e412ada87578692819acfe494c6045ed8323e155eff"
 }

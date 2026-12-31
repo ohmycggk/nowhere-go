@@ -129,7 +129,7 @@ func runNW3Vector(ctx context.Context, cfg nw3Config, log *logger) error {
 	if err != nil {
 		return err
 	}
-	client, err := newNW3Vector(ctx, cfg)
+	client, err := newNW3VectorWithEmber(ctx, cfg, true)
 	if err != nil {
 		return err
 	}
@@ -189,6 +189,13 @@ func runNW3Egress(ctx context.Context, cfg nw3Config, log *logger) error {
 }
 
 func newNW3Vector(ctx context.Context, cfg nw3Config) (*vector.Client, error) {
+	return newNW3VectorWithEmber(ctx, cfg, true)
+}
+
+// newNW3VectorWithEmber controls whether the native Vector keeps a warmed TLS
+// inventory. A one-shot probe must measure a cold setup, so it passes false.
+// Ember applies only to TLS; the QUIC branch deliberately ignores it.
+func newNW3VectorWithEmber(ctx context.Context, cfg nw3Config, ember bool) (*vector.Client, error) {
 	tlsCfg, err := clientTLSConfigALPN(cfg.sni, cfg.pin, cfg.endpoint.host, nw3wire.ALPN)
 	if err != nil {
 		return nil, err
@@ -202,6 +209,7 @@ func newNW3Vector(ctx context.Context, cfg nw3Config) (*vector.Client, error) {
 		UploadMbps:       cfg.rate,
 		DownloadMbps:     cfg.etar,
 		DatagramOverhead: nw3DatagramOverhead(cfg.morph),
+		Ember:            ember,
 	}
 	if cfg.endpoint.hasUDP() && !cfg.endpoint.hasTCP() {
 		vc.DialQUIC = func(dialCtx context.Context) (qio.Conn, error) {

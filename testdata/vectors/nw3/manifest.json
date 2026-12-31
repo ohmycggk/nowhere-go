@@ -1,7 +1,7 @@
 {
   "protocol": "nowhere-v3",
-  "upstream_version": "3.6.1",
-  "upstream_commit": "00000a0f5706767a4a8dc2f662934ec4af282df6",
+  "upstream_version": "3.7.1",
+  "upstream_commit": "00000dfec4f1c6529f9aa26b32895cc1a274d551",
   "exporter_version": "nowhere-vector-export/6",
   "sources": {
     "protocol_md": "Nowhere/docs/protocol.md",
@@ -25,8 +25,10 @@
     "nowhere-go/testdata/vectors/nw3 is the module-local nw3 conformance corpus",
     "vectors.json is a provenance-annotated export of Nowhere/src/tests/protocol/vectors.json at the pinned commit; the upstream blob is byte-identical modulo the four provenance keys",
     "morph.json is derived from the wire contract: upstream ships no fixed Morph KDF vectors, so these are computed with the documented HMAC-SHA256 schedule and pinned here",
-    "cipher.json pins the fixed AES-128-CTR TCP and UDP interoperability vectors from Nowhere v3.4.0/v3.5.0 src/tests/transport/morph/cipher.rs and tcp.rs, revalidated unchanged at v3.6.1",
-    "grade.json pins Core Morph TCP record-masking and QUIC/UDP datagram-masking vectors derived from Nowhere v3.5.0 docs/grade.md for both ChaCha20-IETF and AES-128-CTR, revalidated unchanged at v3.6.1",
+    "cipher.json pins the fixed AES-128-CTR TCP and UDP interoperability vectors from Nowhere v3.4.0/v3.5.0 src/tests/transport/morph/cipher.rs and tcp.rs, revalidated unchanged at v3.7.1",
+    "grade.json pins Core Morph TCP record-masking and QUIC/UDP datagram-masking vectors derived from Nowhere v3.5.0 docs/grade.md for both ChaCha20-IETF and AES-128-CTR, revalidated unchanged at v3.7.1",
+    "v3.6.2 adds Egress UDP target-prefix validation, QUIC Egress stream-id drain, preservation of ready UDP routes during drain, prompt TCP stream release on QUIC close, and TLS UoT flush verification",
+    "v3.7.1 adds Vector TLS Ember standby inventory, early QUIC first-flow session publication, Core Morph vectored writes, and sanitized CLI probe reasons",
     "UPSTREAM.lock vector_tree_sha256 is sha256-tree-v1 over this directory, mirroring UPSTREAM-nw2.lock over testdata/vectors",
     "complete wire hex tables must not be maintained by hand",
     "nw3 auth salt is SHA-256(\"nowhere/nw3/auth-root\"); role_key = HMAC(HMAC(salt, shared_key_text), role_info || 0x01); tag = HMAC-SHA256(role_key, transport || exporter)[0:16]",

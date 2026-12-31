@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -256,7 +257,9 @@ func TestCoreTCPCommitsOnlyAcceptedWriteBytes(t *testing.T) {
 				readCipher:  rc,
 				writeCipher: wc,
 			}
-			accepted := []byte{23, 3, 3, 0, 3, 10, 20, 30, 22, 3, 3, 0, 1, 43}
+			// A handshake record keeps this test on the scalar path; vectored
+			// partial writes are covered below.
+			accepted := []byte{22, 3, 3, 0, 3, 10, 20, 30, 22, 3, 3, 0, 1, 43}
 			abandoned := []byte{1, 0, 1, 0xcc, 0xdd}
 
 			if n, err := conn.Write(accepted); err != nil || n != 2 {
@@ -281,6 +284,311 @@ func TestCoreTCPCommitsOnlyAcceptedWriteBytes(t *testing.T) {
 			}
 			if !bytes.Equal(inner.written, expected) {
 				t.Fatalf("wire = %x, want %x", inner.written, expected)
+			}
+		})
+	}
+}
+
+type vectoredWriteConn struct {
+	net.Conn
+	written       []byte
+	calls         []int
+	borrowed      []bool
+	payloadSource []byte
+}
+
+func (c *vectoredWriteConn) Write(p []byte) (int, error) {
+	c.calls = append(c.calls, len(p))
+	borrowed := len(p) > 0
+	for i := range p {
+		found := false
+		for j := range c.payloadSource {
+			if &p[i] == &c.payloadSource[j] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			borrowed = false
+			break
+		}
+	}
+	c.borrowed = append(c.borrowed, borrowed)
+	c.written = append(c.written, p...)
+	return len(p), nil
+}
+
+func newCoreVectoredTestConn(t *testing.T, suite Cipher) (*tcpConn, *vectoredWriteConn) {
+	t.Helper()
+	keys := Derive([]byte("shared"))
+	var nonce [nonceLen]byte
+	for i := range nonce {
+		nonce[i] = 17
+	}
+	wc, err := newTCPCipher(suite, &keys.TCPC2S, &nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := &vectoredWriteConn{}
+	conn := &tcpConn{
+		Conn:        inner,
+		cipher:      suite,
+		grade:       GradeCore,
+		writeKey:    keys.TCPC2S,
+		nonce:       nonce,
+		writeCipher: wc,
+	}
+	return conn, inner
+}
+
+// prefixWriteConn models a writev-style partial result across the concatenated
+// net.Buffers input. net.Buffers.WriteTo calls Write separately for generic
+// connections, so the fake stops at the requested prefix with an error.
+type prefixWriteConn struct {
+	net.Conn
+	remaining  int
+	err        error
+	failOnFull bool
+	written    []byte
+}
+
+func (c *prefixWriteConn) Write(p []byte) (int, error) {
+	if c.remaining == 0 {
+		return 0, c.err
+	}
+	n := len(p)
+	if c.remaining >= 0 && n > c.remaining {
+		n = c.remaining
+	}
+	c.written = append(c.written, p[:n]...)
+	if c.remaining >= 0 {
+		c.remaining -= n
+		if c.remaining == 0 {
+			if n == len(p) && !c.failOnFull {
+				return n, nil
+			}
+			return n, c.err
+		}
+	}
+	if n != len(p) {
+		if c.err != nil {
+			return n, c.err
+		}
+		return n, io.ErrShortWrite
+	}
+	return n, nil
+}
+
+// scalarRejectTCPConn embeds a real TCPConn so net.Buffers.WriteTo sees net's
+// promoted writeBuffers method (and uses writev), while any accidental scalar
+// write through the wrapper fails the test.
+type scalarRejectTCPConn struct {
+	*net.TCPConn
+}
+
+func (c *scalarRejectTCPConn) Write([]byte) (int, error) {
+	return 0, errors.New("scalar write used for skippable records")
+}
+
+func skippedTestRecord(payload byte) []byte {
+	return []byte{23, 3, 3, 0, 2, payload, payload + 1}
+}
+
+func TestCoreTCPWriteBatchesSkippedRecords(t *testing.T) {
+	for _, suite := range []Cipher{CipherChaCha, CipherAES} {
+		t.Run(suite.String()+"/single", func(t *testing.T) {
+			conn, inner := newCoreVectoredTestConn(t, suite)
+			plain := skippedTestRecord(9)
+			inner.payloadSource = plain
+			if n, err := conn.Write(plain); err != nil || n != len(plain) {
+				t.Fatalf("Write = %d %v, want %d nil", n, err, len(plain))
+			}
+			if len(inner.calls) != 2 || inner.calls[0] != 5 || inner.calls[1] != 2 {
+				t.Fatalf("single-record buffer writes = %v, want [5 2]", inner.calls)
+			}
+			if !inner.borrowed[1] {
+				t.Fatal("single-record payload was copied instead of borrowed")
+			}
+		})
+		t.Run(suite.String()+"/batch", func(t *testing.T) {
+			conn, inner := newCoreVectoredTestConn(t, suite)
+			plain := make([]byte, 0, 42)
+			for i := 0; i < 5; i++ {
+				plain = append(plain, skippedTestRecord(byte(i))...)
+			}
+			plain = append(plain, 22, 3, 3, 0, 2, 0xaa, 0xbb)
+			inner.payloadSource = plain
+			if n, err := conn.Write(plain); err != nil || n != len(plain) {
+				t.Fatalf("Write = %d %v, want %d nil", n, err, len(plain))
+			}
+			wantCalls := []int{5, 2, 5, 2, 5, 2, 5, 2, 5, 2, 7}
+			if len(inner.calls) != len(wantCalls) {
+				t.Fatalf("buffer writes = %v, want %v", inner.calls, wantCalls)
+			}
+			for i, want := range wantCalls {
+				if inner.calls[i] != want {
+					t.Fatalf("buffer writes = %v, want %v", inner.calls, wantCalls)
+				}
+				if i < 10 && inner.borrowed[i] != (i%2 == 1) {
+					t.Fatalf("buffer %d borrowed = %v; headers must be copied, payloads borrowed", i, inner.borrowed[i])
+				}
+			}
+			expected := make([]byte, len(plain))
+			if err := ApplyTCPCore(suite, &conn.writeKey, &conn.nonce, false, expected, plain); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(inner.written, expected) {
+				t.Fatalf("wire = %x, want %x", inner.written, expected)
+			}
+			if conn.writeOff != uint64(len(plain)) || conn.writeRecord.headerLen != 0 || conn.writeRecord.payloadLeft != 0 {
+				t.Fatalf("final state = off %d record %+v", conn.writeOff, conn.writeRecord)
+			}
+		})
+	}
+}
+
+func TestCoreTCPVectoredPartialWritesCommitAcceptedPrefix(t *testing.T) {
+	for _, suite := range []Cipher{CipherChaCha, CipherAES} {
+		for accepted := 0; accepted <= 14; accepted++ {
+			for _, withError := range []bool{false, true} {
+				name := suite.String() + "/accepted=" + strconv.Itoa(accepted) + "/error=" + strconv.FormatBool(withError)
+				t.Run(name, func(t *testing.T) {
+					writeErr := error(nil)
+					if withError {
+						writeErr = errors.New("partial write")
+					}
+					conn, _ := newCoreVectoredTestConn(t, suite)
+					inner := &prefixWriteConn{remaining: accepted, err: writeErr, failOnFull: withError}
+					if writeErr == nil {
+						inner.err = io.ErrShortWrite
+					}
+					conn.Conn = inner
+					first := skippedTestRecord(1)
+					second := skippedTestRecord(2)
+					plain := append(append([]byte(nil), first...), second...)
+					n, err := conn.Write(plain)
+					if n != accepted {
+						t.Fatalf("Write accepted %d, want %d", n, accepted)
+					}
+					if withError {
+						if !errors.Is(err, writeErr) {
+							t.Fatalf("Write error = %v, want %v", err, writeErr)
+						}
+					} else if accepted < len(plain) && !errors.Is(err, io.ErrShortWrite) {
+						t.Fatalf("Write error = %v, want io.ErrShortWrite", err)
+					} else if accepted == len(plain) && err != nil {
+						t.Fatalf("Write error = %v, want nil", err)
+					}
+					var wantState recordState
+					wantState.advanceSlice(plain[:accepted])
+					if conn.writeOff != uint64(accepted) || conn.writeRecord != wantState {
+						t.Fatalf("partial state = off %d record %+v, want off %d record %+v", conn.writeOff, conn.writeRecord, accepted, wantState)
+					}
+					inner.remaining = -1
+					inner.err = nil
+					third := skippedTestRecord(3)
+					retry := append(append([]byte(nil), plain[accepted:]...), third...)
+					if n, err := conn.Write(retry); err != nil || n != len(retry) {
+						t.Fatalf("retry = %d %v, want %d nil", n, err, len(retry))
+					}
+					all := append(append([]byte(nil), plain...), third...)
+					expected := make([]byte, len(all))
+					if err := ApplyTCPCore(suite, &conn.writeKey, &conn.nonce, false, expected, all); err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(inner.written, expected) {
+						t.Fatalf("wire = %x, want %x", inner.written, expected)
+					}
+					if conn.writeOff != uint64(len(all)) || conn.writeRecord.headerLen != 0 || conn.writeRecord.payloadLeft != 0 {
+						t.Fatalf("retry final state = off %d record %+v", conn.writeOff, conn.writeRecord)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCoreTCPVectoredBatchHonorsStreamLimit(t *testing.T) {
+	for _, suite := range []Cipher{CipherChaCha, CipherAES} {
+		t.Run(suite.String(), func(t *testing.T) {
+			conn, inner := newCoreVectoredTestConn(t, suite)
+			plain := append(skippedTestRecord(1), skippedTestRecord(2)...)
+			start := conn.writeCipher.limit() - uint64(len(plain))
+			conn.writeOff = start
+			if n, err := conn.Write(append(plain, skippedTestRecord(3)...)); n != len(plain) || err == nil {
+				t.Fatalf("boundary Write = %d %v, want %d and exhaustion error", n, err, len(plain))
+			}
+			expected := make([]byte, len(plain))
+			copy(expected, plain)
+			wc, err := newTCPCipher(suite, &conn.writeKey, &conn.nonce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state recordState
+			if err := state.apply(wc, start, expected, false); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(inner.written, expected) {
+				t.Fatalf("wire = %x, want %x", inner.written, expected)
+			}
+			if len(inner.calls) != 4 || inner.calls[0] != 5 || inner.calls[1] != 2 || inner.calls[2] != 5 || inner.calls[3] != 2 {
+				t.Fatalf("buffer writes = %v, want [5 2 5 2]", inner.calls)
+			}
+		})
+	}
+}
+
+func TestCoreTCPSkippedRecordsUseRealTCPWritev(t *testing.T) {
+	for _, suite := range []Cipher{CipherChaCha, CipherAES} {
+		t.Run(suite.String(), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			rawClient, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rawClient.Close()
+			rawServer, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rawServer.Close()
+			_ = rawClient.SetDeadline(time.Now().Add(5 * time.Second))
+			_ = rawServer.SetDeadline(time.Now().Add(5 * time.Second))
+
+			conn, _ := newCoreVectoredTestConn(t, suite)
+			conn.Conn = &scalarRejectTCPConn{TCPConn: rawClient.(*net.TCPConn)}
+			plain := append(skippedTestRecord(1), skippedTestRecord(2)...)
+			expected := make([]byte, len(plain))
+			if err := ApplyTCPCore(suite, &conn.writeKey, &conn.nonce, false, expected, plain); err != nil {
+				t.Fatal(err)
+			}
+			type readResult struct {
+				wire []byte
+				err  error
+			}
+			done := make(chan readResult, 1)
+			go func() {
+				wire := make([]byte, len(expected))
+				_, err := io.ReadFull(rawServer, wire)
+				done <- readResult{wire: wire, err: err}
+			}()
+			if n, err := conn.Write(plain); err != nil || n != len(plain) {
+				t.Fatalf("real TCP Write = %d %v, want %d nil", n, err, len(plain))
+			}
+			select {
+			case result := <-done:
+				if result.err != nil {
+					t.Fatal(result.err)
+				}
+				if !bytes.Equal(result.wire, expected) {
+					t.Fatalf("real TCP wire = %x, want %x", result.wire, expected)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out reading real TCP writev output")
 			}
 		})
 	}

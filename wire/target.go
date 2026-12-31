@@ -28,9 +28,10 @@ type Target struct {
 	Port uint16
 }
 
-// NewIPTarget constructs an IP target. IPv4-mapped IPv6 addresses are rejected.
+// NewIPTarget constructs an IP target. IPv4-mapped IPv6 addresses retain their
+// 16-byte IPv6 representation, matching Nowhere's Target codec.
 func NewIPTarget(addr netip.Addr, port uint16) (Target, error) {
-	if !addr.IsValid() || addr.Is4In6() || port == 0 {
+	if !addr.IsValid() || port == 0 {
 		return Target{}, errors.New("nw3: invalid ip target")
 	}
 	return Target{Addr: addr, Port: port}, nil
@@ -92,20 +93,14 @@ func ReadTarget(r io.Reader) (Target, error) {
 		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return Target{}, err
 		}
-		addr, ok := netip.AddrFromSlice(buf[:4])
-		if !ok {
-			return Target{}, errors.New("nw3: invalid ipv4 target")
-		}
+		addr := netip.AddrFrom4([4]byte(buf[:4]))
 		return NewIPTarget(addr, binary.BigEndian.Uint16(buf[4:]))
 	case atypIPv6:
 		var buf [18]byte
 		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return Target{}, err
 		}
-		addr, ok := netip.AddrFromSlice(buf[:16])
-		if !ok {
-			return Target{}, errors.New("nw3: invalid ipv6 target")
-		}
+		addr := netip.AddrFrom16([16]byte(buf[:16]))
 		return NewIPTarget(addr, binary.BigEndian.Uint16(buf[16:]))
 	case atypDomain:
 		var nbuf [1]byte
@@ -116,11 +111,16 @@ func ReadTarget(r io.Reader) (Target, error) {
 		if n == 0 || n > domainLenMax {
 			return Target{}, errors.New("nw3: invalid domain length")
 		}
-		buf := make([]byte, n+2)
+		var storage [targetMaxLen]byte
+		buf := storage[:n+2]
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return Target{}, err
 		}
-		return NewDomainTarget(string(buf[:n]), binary.BigEndian.Uint16(buf[n:]))
+		port := binary.BigEndian.Uint16(buf[n:])
+		if err := validateDomainBytes(buf[:n]); err != nil || port == 0 {
+			return Target{}, errors.New("nw3: invalid domain target")
+		}
+		return Target{Host: string(buf[:n]), Port: port}, nil
 	default:
 		return Target{}, fmt.Errorf("nw3: unknown address type %d", atyp[0])
 	}
@@ -128,8 +128,21 @@ func ReadTarget(r io.Reader) (Target, error) {
 
 // DecodeTarget decodes one target prefix and reports how many bytes it consumed.
 // Trailing payload is left untouched. Target validation is identical to
-// ReadTarget, including nonzero ports and rejection of IPv4-mapped IPv6.
+// ReadTarget, including nonzero ports. IPv4-mapped IPv6 addresses are valid
+// and retain their IPv6 wire representation.
 func DecodeTarget(input []byte) (Target, int, error) {
+	return decodeTarget(input, false)
+}
+
+// ValidTargetPrefix reports whether input starts with a valid encoded Target.
+// It performs the same validation as DecodeTarget without allocating an owned
+// domain string. Trailing payload is ignored.
+func ValidTargetPrefix(input []byte) bool {
+	_, _, err := decodeTarget(input, true)
+	return err == nil
+}
+
+func decodeTarget(input []byte, validateOnly bool) (Target, int, error) {
 	if len(input) == 0 {
 		return Target{}, 0, errors.New("nw3: missing address type")
 	}
@@ -138,10 +151,7 @@ func DecodeTarget(input []byte) (Target, int, error) {
 		if len(input) < targetIPv4Len {
 			return Target{}, 0, errors.New("nw3: truncated IPv4 target")
 		}
-		addr, ok := netip.AddrFromSlice(input[1:5])
-		if !ok {
-			return Target{}, 0, errors.New("nw3: invalid ipv4 target")
-		}
+		addr := netip.AddrFrom4([4]byte(input[1:5]))
 		target, err := NewIPTarget(addr, binary.BigEndian.Uint16(input[5:7]))
 		if err != nil {
 			return Target{}, 0, err
@@ -151,10 +161,7 @@ func DecodeTarget(input []byte) (Target, int, error) {
 		if len(input) < targetIPv6Len {
 			return Target{}, 0, errors.New("nw3: truncated IPv6 target")
 		}
-		addr, ok := netip.AddrFromSlice(input[1:17])
-		if !ok {
-			return Target{}, 0, errors.New("nw3: invalid ipv6 target")
-		}
+		addr := netip.AddrFrom16([16]byte(input[1:17]))
 		target, err := NewIPTarget(addr, binary.BigEndian.Uint16(input[17:19]))
 		if err != nil {
 			return Target{}, 0, err
@@ -172,10 +179,15 @@ func DecodeTarget(input []byte) (Target, int, error) {
 		if len(input) < encodedLen {
 			return Target{}, 0, errors.New("nw3: truncated domain target")
 		}
-		target, err := NewDomainTarget(string(input[2:2+n]), binary.BigEndian.Uint16(input[2+n:encodedLen]))
-		if err != nil {
-			return Target{}, 0, err
+		host := input[2 : 2+n]
+		port := binary.BigEndian.Uint16(input[2+n : encodedLen])
+		if err := validateDomainBytes(host); err != nil || port == 0 {
+			return Target{}, 0, errors.New("nw3: invalid domain target")
 		}
+		if validateOnly {
+			return Target{}, encodedLen, nil
+		}
+		target := Target{Host: string(host), Port: port}
 		return target, encodedLen, nil
 	default:
 		return Target{}, 0, fmt.Errorf("nw3: unknown address type %d", input[0])
@@ -253,7 +265,7 @@ func (t Target) validate() error {
 		return errors.New("nw3: zero target port")
 	}
 	if t.Addr.IsValid() {
-		if t.Host != "" || t.Addr.Is4In6() {
+		if t.Host != "" {
 			return errors.New("nw3: invalid ip target")
 		}
 		return nil
@@ -265,6 +277,10 @@ func (t Target) validate() error {
 }
 
 func validateDomain(host string) error {
+	return validateDomainBytes([]byte(host))
+}
+
+func validateDomainBytes(host []byte) error {
 	if len(host) == 0 || len(host) > domainLenMax {
 		return errors.New("nw3: invalid domain length")
 	}

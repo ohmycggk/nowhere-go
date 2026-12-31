@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	nw3UpstreamVersion = "3.6.1"
-	nw3UpstreamCommit  = "00000a0f5706767a4a8dc2f662934ec4af282df6"
+	nw3UpstreamVersion = "3.7.1"
+	nw3UpstreamCommit  = "00000dfec4f1c6529f9aa26b32895cc1a274d551"
 )
 
 var nw3ProvenanceFiles = []string{

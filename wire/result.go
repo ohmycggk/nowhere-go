@@ -31,10 +31,14 @@ const (
 	RegistrationBusy RegistrationResult = 1
 )
 
+// ErrInvalidSetupResult identifies an illegal one-byte SetupResult. It is
+// distinct from transport and timeout failures while reading that byte.
+var ErrInvalidSetupResult = errors.New("nw3: invalid setup result")
+
 // ParseSetupResult rejects values outside 0..4.
 func ParseSetupResult(b byte) (SetupResult, error) {
 	if b > byte(SetupInternalError) {
-		return 0, errors.New("nw3: invalid setup result")
+		return 0, ErrInvalidSetupResult
 	}
 	return SetupResult(b), nil
 }
