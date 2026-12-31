@@ -808,6 +808,7 @@ func TestEmberClientColdFlushRefillAndSharedFIFO(t *testing.T) {
 	// when the same open is claimed rather than cold.
 	h.client.ember.mu.Lock()
 	before := h.client.ember.state.credit
+	beforeLast := h.client.ember.state.lastDemand
 	h.client.ember.mu.Unlock()
 	udpResult := make(chan error, 1)
 	go func() {
@@ -826,9 +827,15 @@ func TestEmberClientColdFlushRefillAndSharedFIFO(t *testing.T) {
 	}
 	h.client.ember.mu.Lock()
 	after := h.client.ember.state.credit
+	afterLast := h.client.ember.state.lastDemand
 	h.client.ember.mu.Unlock()
-	if math.Abs(after-before-1) > 0.02 {
-		t.Fatalf("credit before claimed open=%v after=%v; demand was duplicated", before, after)
+	gap := afterLast.Sub(beforeLast)
+	if gap < 0 {
+		gap = 0
+	}
+	want := math.Min(float64(EmberTarget), before*math.Exp(-gap.Seconds()/EmberCreditTau.Seconds())+1)
+	if math.Abs(after-want) > 1e-9 {
+		t.Fatalf("credit after single demand = %.15f, want %.15f (before=%.15f gap=%v)", after, want, before, gap)
 	}
 }
 
@@ -842,6 +849,8 @@ func TestEmberClientInvalidRequestRetriesColdOnce(t *testing.T) {
 	waitEmber(t, func() bool { return emberReadyCount(h.client.ember) == 1 })
 	h.client.ember.mu.Lock()
 	h.client.ember.state.cooldownUntil = time.Now().Add(time.Hour)
+	before := h.client.ember.state.credit
+	beforeLast := h.client.ember.state.lastDemand
 	h.client.ember.mu.Unlock()
 	result := make(chan error, 1)
 	go func() {
@@ -862,10 +871,16 @@ func TestEmberClientInvalidRequestRetriesColdOnce(t *testing.T) {
 		t.Fatalf("cold retry failed: %v", err)
 	}
 	h.client.ember.mu.Lock()
-	credit := h.client.ember.state.credit
+	after := h.client.ember.state.credit
+	afterLast := h.client.ember.state.lastDemand
 	h.client.ember.mu.Unlock()
-	if math.Abs(credit-2) > 0.02 {
-		t.Fatalf("credit after one retry = %v, want approximately 2 (no double count)", credit)
+	gap := afterLast.Sub(beforeLast)
+	if gap < 0 {
+		gap = 0
+	}
+	want := math.Min(float64(EmberTarget), before*math.Exp(-gap.Seconds()/EmberCreditTau.Seconds())+1)
+	if math.Abs(after-want) > 1e-9 {
+		t.Fatalf("credit after single demand = %.15f, want %.15f (before=%.15f gap=%v)", after, want, before, gap)
 	}
 	select {
 	case <-h.notify:
