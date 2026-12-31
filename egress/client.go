@@ -332,7 +332,13 @@ func (s *session) tlsOnce(ctx context.Context) int {
 	_ = tlsConn.SetReadDeadline(time.Time{})
 	if err != nil || !ok {
 		if err != nil && ctx.Err() == nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-			_ = wire.WriteSetupResult(tlsConn, wire.SetupInvalidRequest)
+			_ = tlsConn.SetWriteDeadline(time.Now().Add(time.Second))
+			if err := wire.WriteSetupResult(tlsConn, wire.SetupInvalidRequest); err != nil {
+				// tls.Close would replace this deadline and send close_notify with
+				// the next output sequence, even though this record was not sent.
+				_ = tlsConn.NetConn().Close()
+				return 0
+			}
 		}
 		_ = tlsConn.Close()
 		return 0

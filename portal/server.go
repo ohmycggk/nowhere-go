@@ -262,18 +262,41 @@ func (s *Server) serveTCP(ctx context.Context, raw net.Conn) {
 		_ = tlsConn.Close()
 		return
 	}
-	defer tlsConn.Close()
-	_ = tlsConn.SetDeadline(time.Now().Add(s.rt.FlowSetupTimeout))
+	// Authentication consumed the handshake budget. Clear both deadlines so
+	// an expired handshake write deadline cannot poison the first standby reply.
+	_ = tlsConn.SetDeadline(time.Time{})
+	reqTimeout := s.rt.HandshakeTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = s.rt.FlowSetupTimeout
+	}
+	_ = tlsConn.SetReadDeadline(time.Now().Add(reqTimeout))
+	readInterrupted := make(chan struct{})
+	stopRead := context.AfterFunc(ctx, func() {
+		_ = tlsConn.SetReadDeadline(time.Now())
+		close(readInterrupted)
+	})
 	kind, target, ok, err := wire.ReadFlowRequestWithMode(br, s.udpMode)
-	rw := &pipe{Reader: br, write: tlsConn, closer: tlsConn}
+	// If cancellation already started the callback, join it before clearing
+	// the deadline so it cannot poison I/O on a newly established flow.
+	if !stopRead() {
+		<-readInterrupted
+	}
+	_ = tlsConn.SetReadDeadline(time.Time{})
 	if err != nil || !ok {
-		if ok || err != nil {
-			_ = wire.WriteSetupResult(tlsConn, wire.SetupInvalidRequest)
+		if err != nil && ctx.Err() == nil {
+			// Keep setup rejection bounded and, if this record cannot be sent,
+			// close the socket without advancing the TLS output sequence again.
+			_ = tlsConn.SetWriteDeadline(time.Now().Add(time.Second))
+			if err := wire.WriteSetupResult(tlsConn, wire.SetupInvalidRequest); err != nil {
+				_ = tlsConn.NetConn().Close()
+				return
+			}
 		}
 		_ = tlsConn.Close()
 		return
 	}
-	_ = tlsConn.SetDeadline(time.Time{})
+	defer tlsConn.Close()
+	rw := &pipe{Reader: br, write: tlsConn, closer: tlsConn}
 	s.serveFlow(ctx, kind, target, rw, nil, 0, true)
 }
 
@@ -365,11 +388,15 @@ func (s *Server) serveVectorConn(ctx context.Context, conn qio.Conn, router *dgr
 
 func (s *Server) readAndServe(ctx context.Context, router *dgram.Router, st qio.Stream, br *bufio.Reader, client bool, connCtx ...context.Context) {
 	defer st.Close()
-	_ = st.SetReadDeadline(time.Now().Add(s.rt.FlowSetupTimeout))
+	reqTimeout := s.rt.HandshakeTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = s.rt.FlowSetupTimeout
+	}
+	_ = st.SetReadDeadline(time.Now().Add(reqTimeout))
 	kind, target, ok, err := wire.ReadFlowRequestWithMode(br, s.udpMode)
 	_ = st.SetReadDeadline(time.Time{})
 	if err != nil || !ok {
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			_ = wire.WriteSetupResult(st, wire.SetupInvalidRequest)
 		}
 		_ = st.CloseWrite()

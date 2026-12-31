@@ -218,6 +218,10 @@ func (e *ember) establish(generation uint64) {
 	ctx, cancel := context.WithTimeout(e.ctx, e.timeout)
 	defer cancel()
 	conn, err := e.prepare(ctx)
+	prepareTimedOut := ctx.Err() != nil
+	// Preparation has its own FlowSetupTimeout budget. Do not hold that timer
+	// for the entire standby TTL.
+	cancel()
 	if err != nil || conn == nil {
 		if e.ctx.Err() == nil {
 			e.mu.Lock()
@@ -226,7 +230,7 @@ func (e *ember) establish(generation uint64) {
 		}
 		return
 	}
-	if e.ctx.Err() != nil || ctx.Err() != nil {
+	if e.ctx.Err() != nil || prepareTimedOut {
 		hardCloseConn(conn)
 		return
 	}
