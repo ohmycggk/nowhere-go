@@ -115,7 +115,6 @@ func TestEmberInvalidateClosesOnlyOlderWithoutArrayAliasing(t *testing.T) {
 
 func TestEmberClaimReturnsClaimTimePublicationWatermark(t *testing.T) {
 	e, peersOf := stage1Inventory(t, 3)
-	peers := peersOf()
 	conn, claimPub, _, ok := e.claim()
 	if !ok {
 		t.Fatal("initial claim failed")
@@ -131,7 +130,7 @@ func TestEmberClaimReturnsClaimTimePublicationWatermark(t *testing.T) {
 	e.mu.Unlock()
 	e.refill()
 	waitEmber(t, func() bool { return emberReadyCount(e) == 3 })
-	peers = peersOf()
+	peers := peersOf()
 	e.invalidate(claimPub)
 	if got := emberReadyCount(e); got != 1 {
 		t.Fatalf("ready after claim-time invalidation = %d, want 1", got)

@@ -1158,15 +1158,6 @@ func emberReadyCount(e *ember) int {
 	return len(e.state.ready)
 }
 
-func emberClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
-
 func waitEmber(t *testing.T, predicate func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(emberTestLimit)

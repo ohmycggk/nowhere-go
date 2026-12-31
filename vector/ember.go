@@ -219,9 +219,6 @@ func (e *ember) establish(generation uint64) {
 	defer cancel()
 	conn, err := e.prepare(ctx)
 	if err != nil || conn == nil {
-		if err == nil {
-			err = errors.New("nw3: ember prepare returned nil connection")
-		}
 		if e.ctx.Err() == nil {
 			e.mu.Lock()
 			e.state.failed(generation, time.Now())
